@@ -3,12 +3,12 @@
     <channel>
         <title>OpenDisplay</title>
         <item>
-            <title>1.25.0</title>
-            <pubDate>Thu, 01 Oct 2026 17:01:00 +0000</pubDate>
-            <sparkle:version>178</sparkle:version>
-            <sparkle:shortVersionString>1.25.0</sparkle:shortVersionString>
+            <title>1.33.0</title>
+            <pubDate>Fri, 11 Dec 2026 09:19:14 +0000</pubDate>
+            <sparkle:version>266</sparkle:version>
+            <sparkle:shortVersionString>1.33.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/peetzweg/opendisplay/releases/download/v1.25.0/OpenDisplay.dmg" length="2266336" type="application/octet-stream" sparkle:edSignature="EY2UgDtSQEIgQ/fvrQi9WZx+FPxshbReQ9eS3u+UE/kRUXjG1jBUWnEF31nUl1c41mCGs7HdDa1TI45PE1p/BQ=="/>
+            <enclosure url="https://github.com/peetzweg/opendisplay/releases/download/v1.33.0/OpenDisplay.dmg" length="2508746" type="application/octet-stream" sparkle:edSignature="nIZUWVbezhYFnTNiI8VXPfYkZslAQIfshGyhXUnhKxoXHOVTpQdrfOQYZgF8oBKqqat/d8Q8Xc7G7vNLDzNcCg=="/>
         </item>
     </channel>
 </rss>

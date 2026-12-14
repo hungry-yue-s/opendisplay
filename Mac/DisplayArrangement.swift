@@ -18,9 +18,10 @@ enum DisplayArrangement {
 
     /// Stable fingerprint of the active non-OpenDisplay monitor topology.
     static func topologyID(excluding displayID: CGDirectDisplayID? = nil) -> String {
-        let descriptors = activeDisplayIDs(excluding: displayID)
-            .filter { CGDisplayVendorNumber($0) != openDisplayVendorID }
-            .map { id -> String in
+        let descriptors = activeDisplayBounds()
+            .filter { $0.id != displayID && CGDisplayVendorNumber($0.id) != openDisplayVendorID }
+            .map { entry -> String in
+                let id = entry.id
                 let identity: String
                 if let unmanaged = CGDisplayCreateUUIDFromDisplayID(id) {
                     identity = CFUUIDCreateString(nil, unmanaged.takeRetainedValue()) as String
@@ -50,6 +51,53 @@ enum DisplayArrangement {
             hash &*= 1_099_511_628_211
         }
         return String(format: "topo-%016llx", hash)
+    }
+
+    static func peerOrigins(excluding displayID: CGDirectDisplayID? = nil) -> [CGDirectDisplayID: CGPoint] {
+        var origins: [CGDirectDisplayID: CGPoint] = [:]
+        for entry in activeDisplayBounds() where entry.id != displayID && CGDisplayIsMain(entry.id) == 0 {
+            origins[entry.id] = entry.bounds.origin
+        }
+        return origins
+    }
+
+    /// Returns shifted peer display moves to include atomically when placing
+    /// a virtual display at `targetRect`. Returns empty if `targetRect` does
+    /// not fit among the restored peer layout or if any restored peers overlap.
+    static func peerMovesToRestore(
+        placing targetRect: CGRect,
+        livePeers: [(id: CGDirectDisplayID, bounds: CGRect)],
+        savedPeerOrigins: [CGDirectDisplayID: CGPoint]
+    ) -> [(id: CGDirectDisplayID, origin: CGPoint)] {
+        guard !savedPeerOrigins.isEmpty else { return [] }
+        let restoredBounds: [CGRect] = livePeers.map { entry in
+            if let saved = savedPeerOrigins[entry.id] {
+                return CGRect(origin: saved, size: entry.bounds.size)
+            }
+            return entry.bounds
+        }
+        guard fits(targetRect, among: restoredBounds) else { return [] }
+        for i in 0..<restoredBounds.count {
+            for j in (i + 1)..<restoredBounds.count {
+                if strictlyOverlapsAny(restoredBounds[i], displays: [restoredBounds[j]]) {
+                    return []
+                }
+            }
+        }
+        return livePeers.compactMap { entry in
+            guard let saved = savedPeerOrigins[entry.id], entry.bounds.origin != saved else { return nil }
+            return (entry.id, saved)
+        }
+    }
+
+    static func peerMovesToRestore(
+        placing targetRect: CGRect,
+        for displayID: CGDirectDisplayID,
+        savedPeerOrigins: [CGDirectDisplayID: CGPoint]
+    ) -> [(id: CGDirectDisplayID, origin: CGPoint)] {
+        guard !savedPeerOrigins.isEmpty else { return [] }
+        let livePeers = activeDisplayBounds().filter { $0.id != displayID }
+        return peerMovesToRestore(placing: targetRect, livePeers: livePeers, savedPeerOrigins: savedPeerOrigins)
     }
 
     /// Record the origin (global desktop points) the display settled at.
@@ -83,20 +131,36 @@ enum DisplayArrangement {
     /// overlap another display. On rotation, keep the device on the same valid
     /// side of the built-in display or attached neighbour.
     ///
-    /// Nil on first contact (or when a saved record is invalid) — let macOS choose.
+    /// Pass `resizing` when the display already exists and only changes
+    /// mode (a fold, a rotation): it is then left out of the layout the
+    /// placement is checked against, and where it sits now is the fallback
+    /// when the saved spot does not fit today's layout.
+    ///
+    /// Nil on first contact — let macOS choose.
     static func origin(for size: CGSize, device: String,
-                       excludingDisplayID: CGDirectDisplayID? = nil,
+                       resizing displayID: CGDirectDisplayID? = nil,
+                       peerOrigins: [CGDirectDisplayID: CGPoint] = [:],
                        defaults: UserDefaults = .standard) -> CGPoint? {
-        let topology = topologyID(excluding: excludingDisplayID)
+        let topology = topologyID(excluding: displayID)
         let main = CGDisplayBounds(CGMainDisplayID())
-        let others = activeDisplayBounds(excluding: excludingDisplayID)
+        let others = activeDisplayBounds()
+            .filter { $0.id != displayID }
+            .map { entry -> CGRect in
+                if let saved = peerOrigins[entry.id] {
+                    return CGRect(origin: saved, size: entry.bounds.size)
+                }
+                return entry.bounds
+            }
+        let current = displayID.map(CGDisplayBounds)
         return origin(for: size, device: device, topology: topology,
-                      main: main, otherDisplays: others, defaults: defaults)
+                      main: main, otherDisplays: others,
+                      current: current, defaults: defaults)
     }
 
     /// Testable seam for topology-scoped lookup and legacy migration.
     static func origin(for size: CGSize, device: String, topology: String,
                        main: CGRect, otherDisplays: [CGRect],
+                       current: CGRect? = nil,
                        defaults: UserDefaults = .standard) -> CGPoint? {
         let placement: Placement?
         if let scoped = load(key: topologyKey(device, topology: topology), defaults: defaults) {
@@ -109,18 +173,53 @@ enum DisplayArrangement {
         }
         guard let placement else { return nil }
 
-        if placement.rect.size == size {
-            return strictlyOverlapsAny(placement.rect, displays: otherDisplays)
-                ? nil
-                : placement.rect.origin
+        if current == nil, placement.rect.size == size,
+           strictlyOverlapsAny(placement.rect, displays: otherDisplays) {
+            return nil
         }
+        return origin(for: size, saved: placement.rect, side: placement.side,
+                      main: main, others: otherDisplays, current: current)
+    }
 
-        // Validate that a saved side still corresponds to a connected shared
-        // edge with `main` before applying a main-relative rotation remap.
-        if let validSide = side(of: placement.rect, relativeTo: main, preferring: placement.side) {
-            return origin(for: size, from: placement.rect, side: validSide, relativeTo: main)
+    /// Pure policy seam. `others` are the displays already on the desktop,
+    /// never the one being placed; `current` is where that one sits now
+    /// during a live resize.
+    static func origin(for size: CGSize, saved: CGRect, side: Side?, main: CGRect,
+                       others: [CGRect], current: CGRect?) -> CGPoint {
+        let candidate: CGPoint
+        if saved.size == size {
+            candidate = saved.origin
+        } else if let side = self.side(of: saved, relativeTo: main, preferring: side) {
+            // Validate that a saved side still corresponds to a connected
+            // shared edge with `main` before applying a main-relative remap.
+            candidate = origin(for: size, from: saved, side: side, relativeTo: main)
+        } else {
+            candidate = remappedOrigin(from: saved, to: size, against: others)
         }
-        return remappedOrigin(from: placement.rect, to: size, against: otherDisplays)
+        // A record written under another layout (a monitor that is gone, a
+        // neighbour that moved) asks for a spot WindowServer must snap. On a
+        // live display that snap is a second display reconfiguration on
+        // every fold or rotation, ~0.5 s of stale picture each, and the
+        // record never heals because snaps are not saved (#203). The display
+        // already sits somewhere valid: keep it on its side from there.
+        guard let current, !fits(CGRect(origin: candidate, size: size), among: others) else {
+            return candidate
+        }
+        let fromCurrent = remappedOrigin(from: current, to: size, against: others)
+        return fits(CGRect(origin: fromCurrent, size: size), among: others) ? fromCurrent : candidate
+    }
+
+    /// Whether WindowServer would take `rect` as asked: it overlaps no
+    /// other display and touches at least one (a shared corner counts).
+    static func fits(_ rect: CGRect, among displays: [CGRect]) -> Bool {
+        var touches = displays.isEmpty
+        for display in displays {
+            let wide = min(rect.maxX, display.maxX) - max(rect.minX, display.minX)
+            let high = min(rect.maxY, display.maxY) - max(rect.minY, display.minY)
+            if wide > 0, high > 0 { return false }
+            if wide >= 0, high >= 0 { touches = true }
+        }
+        return touches
     }
 
     /// The user-visible slot a virtual display occupies relative to the main
@@ -300,16 +399,12 @@ enum DisplayArrangement {
         overlap(of: first, and: second) ?? 0
     }
 
-    private static func activeDisplayIDs(excluding displayID: CGDirectDisplayID? = nil) -> [CGDirectDisplayID] {
+    private static func activeDisplayBounds() -> [(id: CGDirectDisplayID, bounds: CGRect)] {
         var count: UInt32 = 0
         guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
         guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
-        return ids.prefix(Int(count)).filter { $0 != displayID }
-    }
-
-    private static func activeDisplayBounds(excluding displayID: CGDirectDisplayID? = nil) -> [CGRect] {
-        activeDisplayIDs(excluding: displayID).map(CGDisplayBounds)
+        return ids.prefix(Int(count)).map { ($0, CGDisplayBounds($0)) }
     }
 
     private static func legacyKey(_ device: String) -> String { "displayOrigin.\(device)" }

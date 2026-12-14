@@ -1,6 +1,9 @@
 import SwiftUI
 import Network
 import Combine
+#if canImport(Sparkle)
+import Sparkle
+#endif
 
 /// How the app presents itself. One bundle, switched at runtime via the
 /// activation policy — like Raycast/Hammerspoon style background agents.
@@ -16,6 +19,20 @@ enum AppPresentation: String, CaseIterable {
     }
 }
 
+enum DisconnectDisplayPolicy: String, CaseIterable {
+    case restoreWindows
+    case keepVirtualDisplay
+    case releaseImmediately
+
+    var label: String {
+        switch self {
+        case .restoreWindows: return "释放并恢复窗口"
+        case .keepVirtualDisplay: return "保留虚拟屏"
+        case .releaseImmediately: return "直接释放"
+        }
+    }
+}
+
 @main
 struct OpenSidecarMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
@@ -26,16 +43,39 @@ struct OpenSidecarMacApp: App {
             get: { controller.presentation == .menuBar },
             set: { _ in }
         )) {
+            #if canImport(Sparkle)
+            ContentView(controller: controller, updater: appDelegate.updater)
+            #else
             ContentView(controller: controller)
+            #endif
         } label: {
-            Image(systemName: controller.running
-                  ? "rectangle.on.rectangle.fill" : "rectangle.on.rectangle")
+            menuBarIcon(running: controller.running)
         }
         .menuBarExtraStyle(.window)
+    }
+
+    @ViewBuilder
+    private func menuBarIcon(running: Bool) -> some View {
+        let asset = running ? "OpenDisplaySymbolFilled" : "OpenDisplaySymbol"
+        if NSImage(named: asset) != nil {
+            Image(asset)
+        } else {
+            Image(systemName: running ? "rectangle.on.rectangle.fill" : "rectangle.on.rectangle")
+        }
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    #if canImport(Sparkle)
+    // Sparkle's standard updater. `startingUpdater: true` boots the updater
+    // immediately so scheduled background checks (SUEnableAutomaticChecks)
+    // run; the menu item drives manual "Check for Updates…". Held for the
+    // app's lifetime here so every window (menu bar + control window) shares
+    // one updater instance.
+    let updater = SPUStandardUpdaterController(
+        startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+    #endif
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         Task { @MainActor in
             let controller = SenderController.shared
@@ -56,6 +96,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        #if canImport(Sparkle)
+        // Hand the updater to the control window, which is built outside the
+        // SwiftUI App scene (NSHostingView), so it can offer the same button.
+        MainWindow.updater = updater
+        #endif
         let presentation = SenderController.shared.presentation
         NSApp.setActivationPolicy(presentation == .dock ? .regular : .accessory)
         if presentation != .menuBar {
@@ -76,16 +121,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 enum MainWindow {
     private static var window: NSWindow?
+    #if canImport(Sparkle)
+    // Set once at launch by AppDelegate so the control window can share the
+    // app's single Sparkle updater.
+    static var updater: SPUStandardUpdaterController?
+    #endif
 
     static func show() {
         if window == nil {
             let w = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 520, height: 680),
+                contentRect: NSRect(x: 0, y: 0, width: 460, height: 600),
                 styleMask: [.titled, .closable, .miniaturizable],
                 backing: .buffered, defer: false)
-            w.title = "OpenDisplay · 安卓 USB"
-            w.contentView = NSHostingView(
-                rootView: ContentView(controller: SenderController.shared))
+            w.title = "OpenDisplay"
+            #if canImport(Sparkle)
+            let rootView = ContentView(controller: SenderController.shared, updater: updater)
+            #else
+            let rootView = ContentView(controller: SenderController.shared)
+            #endif
+            w.contentView = NSHostingView(rootView: rootView)
             w.isReleasedWhenClosed = false
             w.center()
             window = w
@@ -96,9 +150,9 @@ enum MainWindow {
 }
 
 enum ConnectionTarget: Hashable {
-    case usb(udid: String?)           // wired via built-in usbmuxd; nil = first device
+    case usb(udid: String?)           // wired via built-in usbmuxd or AOA
     case wifi(NWBrowser.Result)       // discovered via Bonjour
-    case android(serial: String, port: UInt16)
+    case android(serial: String, port: UInt16) // ADB fallback when adb server is active
 
     /// Stable identity for sessions and persistence — survives Bonjour
     /// re-discovery (fresh NWBrowser.Result) and USB replugs (new DeviceID).
@@ -158,7 +212,8 @@ final class DeviceSession: ObservableObject, Identifiable {
     @Published var wired = false
 
     var transportLabel: String {
-        if case .android = target { return "安卓 USB" }
+        if case .android = target { return "USB (ADB)" }
+        if let udid = usbUDID, AOA.serial(fromUDID: udid) != nil { return "USB (AOA)" }
         return onUSB ? "USB" : wired ? "Cable" : "WiFi"
     }
 
@@ -202,20 +257,6 @@ final class DeviceSession: ObservableObject, Identifiable {
     }
 }
 
-enum DisconnectDisplayPolicy: String, CaseIterable {
-    case restoreWindows
-    case keepVirtualDisplay
-    case releaseImmediately
-
-    var label: String {
-        switch self {
-        case .restoreWindows: return "释放并恢复窗口"
-        case .keepVirtualDisplay: return "保留虚拟屏"
-        case .releaseImmediately: return "直接释放"
-        }
-    }
-}
-
 struct ParkedVirtualDisplay {
     let display: VirtualDisplay
     let identityOffset: UInt32
@@ -233,7 +274,7 @@ final class SenderController: ObservableObject {
     }
 
     @Published var presentation = AppPresentation(
-        rawValue: UserDefaults.standard.string(forKey: "presentation") ?? "") ?? .dock {
+        rawValue: UserDefaults.standard.string(forKey: "presentation") ?? "") ?? .menuBar {
         didSet {
             UserDefaults.standard.set(presentation.rawValue, forKey: "presentation")
             NSApp.setActivationPolicy(presentation == .dock ? .regular : .accessory)
@@ -246,8 +287,18 @@ final class SenderController: ObservableObject {
     @Published var sessions: [DeviceSession] = []
     @Published private(set) var parkedDisplays: [String: ParkedVirtualDisplay] = [:]
     @Published var discovered: [NWBrowser.Result] = []
+    // Every cabled device: usbmuxd's iPhones and iPads plus Android devices
+    // in accessory mode (udid `aoa:<serial>`). The connection policy treats
+    // them alike.
     @Published var usbDevices: [UsbmuxDevice] = []
     let androidUSB = AndroidUSB()
+    private var usbmuxDevices: [UsbmuxDevice] = []
+    private var accessoryDevices: [UsbmuxDevice] = []
+    private var aoaBusySerials: Set<String> = []
+    private var aoaDialFailedSerials: Set<String> = []
+    private var knownAndroidSerials = Set(UserDefaults.standard.stringArray(forKey: "knownAndroidSerials") ?? []) {
+        didSet { UserDefaults.standard.set(Array(knownAndroidSerials), forKey: "knownAndroidSerials") }
+    }
     // `-host x.x.x.x` / `-port n` bypass usbmuxd with a manual TCP endpoint
     // (debugging escape hatch, e.g. an iproxy or SSH tunnel).
     @Published var host = UserDefaults.standard.string(forKey: "host") ?? "127.0.0.1"
@@ -266,7 +317,7 @@ final class SenderController: ObservableObject {
                 releaseAllParkedDisplays(captureSnapshots: false)
             case .restoreWindows:
                 for (id, parked) in parkedDisplays where parked.releaseTask == nil {
-                    releaseParkedDisplay(for: id, captureSnapshot: true, reason: "policy switch")
+                    releaseParkedDisplay(forKey: id, captureSnapshot: true, reason: "policy switch")
                 }
             case .keepVirtualDisplay:
                 for (id, parked) in parkedDisplays where parked.releaseTask != nil {
@@ -284,7 +335,15 @@ final class SenderController: ObservableObject {
     var running: Bool { !sessions.isEmpty }
 
     private var browser: NWBrowser?
+    /// Local Network access is off for this app. macOS has no API to ask,
+    /// but a browse it blocks waits with a policy-denied error.
+    @Published private(set) var localNetworkDenied = false
+    private var browserRestart: Task<Void, Never>?
+    private var browserRestartDelay = Duration.seconds(2)
+    private var lastLoggedBrowserState = ""
+    private var lastLoggedReceivers: [String]?
     private var usbWatcher: UsbmuxDeviceWatcher?
+    private var accessoryWatcher: AccessoryDeviceWatcher?
 
     // Connection policy — one session per physical device, and the cable
     // wins whenever it's available (lower, steadier latency than WiFi):
@@ -338,6 +397,11 @@ final class SenderController: ObservableObject {
     // same, so the opt-out simply holds until the user connects by hand.
     // In memory: a relaunched sender starts fresh.
     private var cableOptOut: Set<String> = []
+    // Accessory-mode devices whose receiver app quit (`closing`). Dialing one
+    // opens the app again, so the next wired-list change must not redial it:
+    // the opt-out holds until the device is unplugged or the user connects it.
+    // In memory, like cableOptOut.
+    private var receiverClosedOnCable: Set<String> = []
     // Every service seen on the cable this run: a Disconnect counts as a
     // cable opt-out even while the record is briefly gone (receiver asleep).
     private var everOnCable: Set<String> = []
@@ -345,6 +409,9 @@ final class SenderController: ObservableObject {
     init() {
         androidUSB.onReady = { [weak self] serial, port in
             guard let self else { return }
+            if let aoaSession = self.session(for: "usb:aoa:\(serial)"), !aoaSession.failed {
+                return
+            }
             if let old = self.session(for: "android:\(serial)") {
                 if old.target == .android(serial: serial, port: port) { return }
                 self.end(old)
@@ -358,12 +425,22 @@ final class SenderController: ObservableObject {
         androidUSB.start()
         startBrowsing()
         usbWatcher = UsbmuxDeviceWatcher { [weak self] devices in
-            guard let self else { return }
-            let detached = Set(self.usbDevices.map(\.udid)).subtracting(devices.map(\.udid))
-            self.usbDevices = devices
-            self.failover(detachedUDIDs: detached)
-            self.autoConnect()
+            self?.usbmuxDevices = devices
+            self?.wiredDevicesChanged()
         }
+        accessoryWatcher = AccessoryDeviceWatcher(
+            onChange: { [weak self] devices in
+                self?.accessoryDevices = devices
+                self?.wiredDevicesChanged()
+                self?.syncAndroidUSBIgnoredSerials()
+            },
+            onBusyChange: { [weak self] busy in
+                guard let self else { return }
+                self.aoaBusySerials = busy
+                self.syncAndroidUSBIgnoredSerials()
+                if !busy.isEmpty { self.androidUSB.nudge() }
+            }
+        )
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(2))
             self.wifiAutoConnectArmed = true
@@ -371,13 +448,39 @@ final class SenderController: ObservableObject {
         }
     }
 
+    private func syncAndroidUSBIgnoredSerials() {
+        var ignored = Set<String>()
+        for device in accessoryDevices {
+            if let serial = AOA.serial(fromUDID: device.udid),
+               !aoaBusySerials.contains(serial),
+               !aoaDialFailedSerials.contains(serial) {
+                ignored.insert(serial)
+            }
+        }
+        for s in sessions where !s.failed {
+            if case .usb(let udid?) = s.target, let serial = AOA.serial(fromUDID: udid) {
+                ignored.insert(serial)
+            }
+        }
+        if androidUSB.ignoredSerials != ignored {
+            androidUSB.ignoredSerials = ignored
+        }
+    }
+
     private func startBrowsing() {
         // TXT records carry the receiver's install id (new receivers).
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_opensidecar._tcp", domain: nil), using: .tcp)
+        browser.stateUpdateHandler = { [weak self, weak browser] state in
+            DispatchQueue.main.async {
+                guard let self, let browser, self.browser === browser else { return }
+                self.browserStateChanged(state)
+            }
+        }
         browser.browseResultsChangedHandler = { [weak self] results, _ in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.discovered = Array(results)
+                self.logDiscoveredReceivers()
                 self.endSessionsWhoseServiceVanished()
                 self.autoConnect()
                 self.connectNewlyCabled()
@@ -385,6 +488,58 @@ final class SenderController: ObservableObject {
         }
         browser.start(queue: .main)
         self.browser = browser
+    }
+
+    /// A browse that fails or is blocked shows no devices and logged nothing
+    /// (#463): say why, and start over after a failure, which is final.
+    private func browserStateChanged(_ state: NWBrowser.State) {
+        let line: String
+        switch state {
+        case .ready:
+            localNetworkDenied = false
+            browserRestartDelay = .seconds(2)
+            line = "WiFi discovery: browsing for receivers"
+        case .waiting(let error):
+            localNetworkDenied = Self.isPolicyDenied(error)
+            line = localNetworkDenied
+                ? "WiFi discovery: blocked, Local Network access is off for this app"
+                    + " (System Settings > Privacy & Security > Local Network)"
+                : "WiFi discovery: waiting (\(error))"
+        case .failed(let error):
+            localNetworkDenied = Self.isPolicyDenied(error)
+            let delay = browserRestartDelay
+            browserRestartDelay = min(delay * 2, .seconds(60))
+            browser?.cancel()
+            browserRestart?.cancel()
+            browserRestart = Task { [weak self] in
+                try? await Task.sleep(for: delay)
+                guard let self, !Task.isCancelled else { return }
+                self.startBrowsing()
+            }
+            line = "WiFi discovery: failed (\(error)), restarting in \(delay.components.seconds)s"
+        default:
+            return
+        }
+        // A browser can flap between the same states; log only a change.
+        guard line != lastLoggedBrowserState else { return }
+        lastLoggedBrowserState = line
+        Log.info(line)
+    }
+
+    private static func isPolicyDenied(_ error: NWError) -> Bool {
+        if case .dns(let code) = error { return code == DNSServiceErrorType(kDNSServiceErr_PolicyDenied) }
+        return false
+    }
+
+    /// Which receivers the browse sees, logged when the set changes, so a
+    /// report with an empty device list shows whether anything answered.
+    private func logDiscoveredReceivers() {
+        let names = discovered.compactMap { serviceName(of: $0) }.sorted()
+        guard names != lastLoggedReceivers else { return }
+        lastLoggedReceivers = names
+        Log.info(names.isEmpty
+                 ? "WiFi discovery: no receivers found"
+                 : "WiFi discovery: found \(names.joined(separator: ", "))")
     }
 
     // MARK: - Physical-device identity
@@ -430,11 +585,7 @@ final class SenderController: ObservableObject {
             return direct
         }
         return sessions.first { s in
-            guard !s.failed else { return false }
-            if case .android = s.target {
-                return txtID(of: result).map { $0 == s.deviceID } ?? false
-            }
-            guard case .usb(let udid) = s.target else { return false }
+            guard !s.failed, case .usb(let udid) = s.target else { return false }
             if let id = txtID(of: result), s.deviceID == id { return true }
             if let udid, let device = usbDevices.first(where: { $0.udid == udid }),
                sameDevice(result, device) { return true }
@@ -458,12 +609,14 @@ final class SenderController: ObservableObject {
             connect(to: .usb(udid: nil))
         }
         for device in usbDevices {
+            // Not even a cable upgrade: the dial would reopen the app.
+            guard !receiverClosedOnCable.contains(device.udid) else { continue }
             if let covering = activeSession(coveringUSB: device) {
                 // usbDisabled gates auto-connecting a device, not the
                 // transport of a session the user deliberately has running —
                 // however it was started, the cable is better: take it.
                 upgradeToUSB(covering, device: device)
-            } else if !usbDisabled.contains("usb:\(device.udid)") {
+            } else if !usbDisabled.contains("usb:\(device.udid)"), connectsOnAttach(device) {
                 connect(to: .usb(udid: device.udid))
             }
         }
@@ -482,8 +635,20 @@ final class SenderController: ObservableObject {
     /// the cable — its WiFi service must not be grabbed in the launch race.
     private func cabled(_ result: NWBrowser.Result) -> Bool {
         usbDevices.contains {
-            sameDevice(result, $0) && !usbDisabled.contains("usb:\($0.udid)")
+            sameDevice(result, $0) && !usbDisabled.contains("usb:\($0.udid)") && connectsOnAttach($0)
         }
+    }
+
+    /// Dialing an Android device in accessory mode switches its USB mode and
+    /// opens the receiver app on it, so plugging in only connects a device
+    /// that streamed over the cable before (its install id is known).
+    /// Anything else is any Android phone plugged in to charge: the first
+    /// connect is a click in the device list.
+    private func connectsOnAttach(_ device: UsbmuxDevice) -> Bool {
+        guard let serial = AOA.serial(fromUDID: device.udid) else { return true }
+        return !receiverClosedOnCable.contains(device.udid)
+            && !aoaDialFailedSerials.contains(serial)
+            && (installIDByUDID[device.udid] != nil || knownAndroidSerials.contains(serial))
     }
 
     /// A Mac receiver just appeared on the direct cable: connect to it unless
@@ -524,6 +689,28 @@ final class SenderController: ObservableObject {
         }
     }
 
+    private func wiredDevicesChanged() {
+        let devices = usbmuxDevices + accessoryDevices
+        let detached = Set(usbDevices.map(\.udid)).subtracting(devices.map(\.udid))
+        usbDevices = devices
+        receiverClosedOnCable.subtract(detached)
+        for udid in detached {
+            if let serial = AOA.serial(fromUDID: udid) {
+                aoaDialFailedSerials.remove(serial)
+            }
+        }
+        failover(detachedUDIDs: detached)
+        autoConnect()
+    }
+
+    /// How to dial a cabled device: usbmuxd, or accessory mode for Android.
+    private func wiredTransport(udid: String?, port: UInt16) -> SenderTransport {
+        if let serial = udid.flatMap(AOA.serial(fromUDID:)) {
+            return .accessory(serial: serial)
+        }
+        return .usb(udid: udid, port: port)
+    }
+
     /// Cable plugged in while the device streams over WiFi: migrate the live
     /// session onto USB. No-op when the session is already cabled.
     private func upgradeToUSB(_ session: DeviceSession, device: UsbmuxDevice) {
@@ -534,7 +721,7 @@ final class SenderController: ObservableObject {
         // The match may have been by name only — pin the strong identity so
         // future matching (and the next launch) recognizes the pair.
         if let id = session.deviceID { installIDByUDID[device.udid] = id }
-        session.sender.switchTransport(to: .usb(udid: device.udid, port: portNum))
+        session.sender.switchTransport(to: wiredTransport(udid: device.udid, port: portNum))
     }
 
     /// Cable unplugged under a live session: fail over to the device's WiFi
@@ -591,11 +778,8 @@ final class SenderController: ObservableObject {
         // Failed sessions hold no pipeline: a USB corpse must never win the
         // "keep the cable" rule against a working WiFi session.
         let usbSessionIDs = Set(sessions.compactMap { s -> String? in
-            guard !s.failed else { return nil }
-            switch s.target {
-            case .usb, .android: return s.deviceID
-            case .wifi: return nil
-            }
+            if case .usb = s.target, !s.failed { return s.deviceID }
+            return nil
         })
         let cabledNames = Set(usbDevices.compactMap { device -> String? in
             guard let s = session(for: "usb:\(device.udid)"), !s.failed else { return nil }
@@ -621,12 +805,25 @@ final class SenderController: ObservableObject {
             if let device = usbDevices.first(where: { $0.udid == udid }), let name = device.name {
                 return name
             }
-            return udid == nil ? "Manual (\(host):\(port))" : "iPhone / iPad"
-        case .wifi(let result):
-            return serviceName(of: result) ?? "WiFi device"
+            if udid == nil { return "Manual (\(host):\(port))" }
+            return udid.flatMap(AOA.serial(fromUDID:)) == nil ? "iPhone / iPad" : "Android device"
         case .android(let serial, _):
             return androidUSB.devices.first { $0.id == serial }?.name ?? "Android"
+        case .wifi(let result):
+            return serviceName(of: result) ?? "WiFi device"
         }
+    }
+
+    /// Normalize AOA (`usb:aoa:<serial>`) and ADB (`android:<serial>`) so parked
+    /// displays and window snapshots carry across transport switches.
+    private static func canonicalDisplayKey(for sessionID: String) -> String {
+        if sessionID.hasPrefix("usb:aoa:") {
+            return "android-usb:" + sessionID.dropFirst("usb:aoa:".count)
+        }
+        if sessionID.hasPrefix("android:") {
+            return "android-usb:" + sessionID.dropFirst("android:".count)
+        }
+        return sessionID
     }
 
     func session(for id: String) -> DeviceSession? {
@@ -669,8 +866,21 @@ final class SenderController: ObservableObject {
         let covering: DeviceSession?
         switch target {
         case .usb(let udid?):
-            covering = usbDevices.first(where: { $0.udid == udid })
-                .flatMap { activeSession(coveringUSB: $0) }
+            if let direct = usbDevices.first(where: { $0.udid == udid })
+                .flatMap({ activeSession(coveringUSB: $0) }) {
+                covering = direct
+            } else if let serial = AOA.serial(fromUDID: udid),
+                      let adbSession = session(for: "android:\(serial)"), !adbSession.failed {
+                covering = adbSession
+            } else {
+                covering = nil
+            }
+        case .android(let serial, _):
+            if let aoaSession = session(for: "usb:aoa:\(serial)"), !aoaSession.failed {
+                covering = aoaSession
+            } else {
+                covering = nil
+            }
         case .wifi(let result):
             covering = activeSession(coveringWiFi: result)
         default:
@@ -684,8 +894,16 @@ final class SenderController: ObservableObject {
 
         // Connecting a device clears its "don't auto-connect" state.
         switch target {
-        case .usb: usbDisabled.remove(id)
-        case .android: break
+        case .usb(let udid):
+            usbDisabled.remove(id)
+            if userInitiated, let udid {
+                receiverClosedOnCable.remove(udid)
+                if let serial = AOA.serial(fromUDID: udid) {
+                    aoaDialFailedSerials.remove(serial)
+                }
+            }
+        case .android:
+            break
         case .wifi(let result):
             wifiRemembered.insert(id)
             if userInitiated, let name = serviceName(of: result) { cableOptOut.remove(name) }
@@ -700,22 +918,23 @@ final class SenderController: ObservableObject {
                 transport = .tcp(.hostPort(host: NWEndpoint.Host(host),
                                            port: NWEndpoint.Port(rawValue: portNum)!))
             } else {
-                transport = .usb(udid: udid, port: portNum)
+                transport = wiredTransport(udid: udid, port: portNum)
             }
-        case .wifi(let result):
-            transport = .tcp(result.endpoint)
         case .android(_, let port):
             transport = .tcp(.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!))
+        case .wifi(let result):
+            transport = .tcp(result.endpoint)
         }
 
         let name = label(for: target)
+        let displayKey = Self.canonicalDisplayKey(for: id)
         let sender = MacSender(transport: transport, name: name, mode: mode,
-                               quality: quality, displaySerial: Self.displaySerial(for: id),
-                               identityOffset: parkedDisplays[id]?.identityOffset ?? identityOffset(for: id),
+                               quality: quality, displaySerial: Self.displaySerial(for: displayKey),
+                               identityOffset: parkedDisplays[displayKey]?.identityOffset ?? identityOffset(for: displayKey),
                                awaitingWake: awaitingWake)
         sender.claimExistingVirtualDisplay = { [weak self] in
             guard let self, self.mode == .extend else { return nil }
-            return self.claimParkedDisplay(for: id)
+            return self.claimParkedDisplay(forKey: displayKey)
         }
         let session = DeviceSession(id: id, target: target, name: name, sender: sender)
         if case .wifi(let result) = target {
@@ -741,6 +960,16 @@ final class SenderController: ObservableObject {
             }
             if case .usb(let udid?) = session.target, let installID = info.id {
                 self.installIDByUDID[udid] = installID
+                if let serial = AOA.serial(fromUDID: udid) {
+                    self.aoaDialFailedSerials.remove(serial)
+                    self.knownAndroidSerials.insert(serial)
+                }
+            }
+            if case .android(let serial, _) = session.target {
+                self.knownAndroidSerials.insert(serial)
+                if let installID = info.id {
+                    self.installIDByUDID[AOA.udid(serial: serial)] = installID
+                }
             }
             self.dedupeSessions()
             // The learned identity may reveal that this WiFi session's device
@@ -781,37 +1010,12 @@ final class SenderController: ObservableObject {
             Log.info("session \(session.id) capture stopped via the system UI — honoring as disconnect")
             self.disconnect(session, immediateRelease: true, captureSnapshot: false)
         }
-        sender.onEncoderFailed = { [weak self, weak session] message in
-            guard let self, let session, self.session(for: session.id) === session else { return }
-            Log.info("session \(session.id) encoder failed — \(message)")
-            session.status = "Failed: \(message)"
-            session.failed = true
-            self.parkOrReleaseStoppedDisplay(for: session, mode: self.defaultParkMode)
-        }
-        sender.onExtendDisplayReady = { [weak self, weak session] displayID, reusedExisting in
-            guard let self, let session, self.session(for: session.id) === session else { return }
-            if reusedExisting {
-                WindowLayoutStore.clear(for: session.id)
-                return
-            }
-            guard self.disconnectDisplayPolicy == .restoreWindows,
-                  let snapshot = WindowLayoutStore.takeValidSnapshot(for: session.id) else { return }
-            Task { @MainActor [weak self, weak session] in
-                try? await Task.sleep(for: .milliseconds(600))
-                guard let self, let session, self.session(for: session.id) === session,
-                      !CGDisplayBounds(displayID).isEmpty else { return }
-                let report = await Task.detached(priority: .userInitiated) {
-                    WindowLayoutManager.restore(snapshot, onto: displayID)
-                }.value
-                Log.info("window layout restore for \(session.id) on display \(displayID): applied \(report.applied)/\(report.matched) (captured \(report.total))")
-            }
-        }
         sender.onDisplayIdentityBumped = { [weak session] totalOffset in
             // The sender reports the validated absolute offset — store it
             // as-is. Adding would double-count when a rotation rebuild
             // re-discovers the same poisoned identity within one session.
             guard let session else { return }
-            UserDefaults.standard.set(Int(totalOffset), forKey: Self.identityOffsetKey(for: session.id))
+            UserDefaults.standard.set(Int(totalOffset), forKey: Self.identityOffsetKey(for: displayKey))
             Log.info("display identity for \(session.id) moved to offset \(totalOffset) — "
                 + "macOS saved hostile state for the old one")
         }
@@ -824,9 +1028,41 @@ final class SenderController: ObservableObject {
             // the normal discovery/auto-connect paths.
             guard let self, let session, self.session(for: session.id) === session else { return }
             Log.info("session \(session.id) closed by the receiver — ending")
+            if session.onUSB, let udid = session.usbUDID, AOA.serial(fromUDID: udid) != nil {
+                self.receiverClosedOnCable.insert(udid)
+            }
             self.end(session)
         }
+        sender.onAccessoryBusy = { [weak self, weak session] in
+            guard let self, let session, self.session(for: session.id) === session else { return }
+            if case .usb(let udid?) = session.target, let serial = AOA.serial(fromUDID: udid) {
+                Log.info("AOA busy for \(session.id) — handing off to ADB fallback if available")
+                self.aoaDialFailedSerials.insert(serial)
+                self.end(session)
+                self.syncAndroidUSBIgnoredSerials()
+                self.androidUSB.nudge()
+            }
+        }
+        sender.onExtendDisplayReady = { [weak self, weak session] displayID, reusedExisting in
+            guard let self, let session, self.session(for: session.id) === session else { return }
+            if reusedExisting {
+                WindowLayoutStore.clear(for: displayKey)
+                return
+            }
+            guard self.disconnectDisplayPolicy == .restoreWindows,
+                  let snapshot = WindowLayoutStore.takeValidSnapshot(for: displayKey) else { return }
+            Task { @MainActor [weak self, weak session] in
+                try? await Task.sleep(for: .milliseconds(600))
+                guard let self, let session, self.session(for: session.id) === session,
+                      !CGDisplayBounds(displayID).isEmpty else { return }
+                let report = await Task.detached(priority: .userInitiated) {
+                    WindowLayoutManager.restore(snapshot, onto: displayID)
+                }.value
+                Log.info("window layout restore for \(session.id) on display \(displayID): applied \(report.applied)/\(report.matched) (captured \(report.total))")
+            }
+        }
         sessions.append(session)
+        syncAndroidUSBIgnoredSerials()
         Task {
             do {
                 try await sender.start()
@@ -840,6 +1076,13 @@ final class SenderController: ObservableObject {
                 // live-looking session would swallow every future connect.
                 session.failed = true
                 sender.stop(preservingVirtualDisplay: false)
+                if case .usb(let udid?) = target, let serial = AOA.serial(fromUDID: udid) {
+                    self.aoaDialFailedSerials.insert(serial)
+                    self.syncAndroidUSBIgnoredSerials()
+                    self.androidUSB.nudge()
+                } else {
+                    self.syncAndroidUSBIgnoredSerials()
+                }
             }
         }
     }
@@ -854,13 +1097,14 @@ final class SenderController: ObservableObject {
     }
 
     func captureWindowSnapshot(for displayID: CGDirectDisplayID, sessionID: String) {
+        let key = Self.canonicalDisplayKey(for: sessionID)
         switch WindowLayoutManager.capture(displayID: displayID) {
         case .captured(let snapshot):
             if snapshot.windows.isEmpty {
-                WindowLayoutStore.clear(for: sessionID)
+                WindowLayoutStore.clear(for: key)
                 Log.info("window layout snapshot for \(sessionID): 0 windows on display \(displayID) — cleared")
             } else {
-                WindowLayoutStore.save(snapshot, for: sessionID)
+                WindowLayoutStore.save(snapshot, for: key)
                 Log.info("captured \(snapshot.windows.count) window(s) for \(sessionID) on display \(displayID)")
             }
         case .untrusted:
@@ -870,62 +1114,69 @@ final class SenderController: ObservableObject {
         }
     }
 
-    private func parkDisplay(_ display: VirtualDisplay, for sessionID: String,
+    private func parkDisplay(_ display: VirtualDisplay, forKey key: String,
                              identityOffset: UInt32, deviceName: String,
                              autoReleaseAfter delay: TimeInterval?) {
-        parkedDisplays[sessionID]?.releaseTask?.cancel()
+        parkedDisplays[key]?.releaseTask?.cancel()
         let task: Task<Void, Never>? = delay.map { seconds in
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(seconds))
                 guard !Task.isCancelled else { return }
-                self?.releaseParkedDisplay(for: sessionID, captureSnapshot: true, reason: "grace timeout")
+                self?.releaseParkedDisplay(forKey: key, captureSnapshot: true, reason: "grace timeout")
             }
         }
-        parkedDisplays[sessionID] = ParkedVirtualDisplay(
+        parkedDisplays[key] = ParkedVirtualDisplay(
             display: display,
             identityOffset: identityOffset,
             deviceName: deviceName,
             releaseTask: task)
     }
 
-    private func claimParkedDisplay(for sessionID: String) -> (display: VirtualDisplay, identityOffset: UInt32)? {
-        guard let parked = parkedDisplays.removeValue(forKey: sessionID) else { return nil }
+    private func claimParkedDisplay(forKey key: String) -> (display: VirtualDisplay, identityOffset: UInt32)? {
+        guard let parked = parkedDisplays.removeValue(forKey: key) else { return nil }
         parked.releaseTask?.cancel()
         guard !CGDisplayBounds(parked.display.displayID).isEmpty else { return nil }
-        Log.info("claimed parked virtual display \(parked.display.displayID) for \(sessionID)")
+        Log.info("claimed parked virtual display \(parked.display.displayID) for \(key)")
         return (parked.display, parked.identityOffset)
     }
 
     func hasParkedDisplay(for sessionID: String) -> Bool {
-        parkedDisplays[sessionID] != nil
+        parkedDisplays[Self.canonicalDisplayKey(for: sessionID)] != nil
     }
 
     func releaseParkedDisplay(for sessionID: String, captureSnapshot: Bool? = nil, reason: String = "manual") {
-        guard let parked = parkedDisplays.removeValue(forKey: sessionID) else { return }
+        releaseParkedDisplay(forKey: Self.canonicalDisplayKey(for: sessionID),
+                             captureSnapshot: captureSnapshot,
+                             reason: reason)
+    }
+
+    func releaseParkedDisplay(forKey key: String, captureSnapshot: Bool? = nil, reason: String = "manual") {
+        guard let parked = parkedDisplays.removeValue(forKey: key) else { return }
         parked.releaseTask?.cancel()
         if captureSnapshot ?? (disconnectDisplayPolicy == .restoreWindows) {
-            captureWindowSnapshot(for: parked.display.displayID, sessionID: sessionID)
+            captureWindowSnapshot(for: parked.display.displayID, sessionID: key)
         }
-        Log.info("released parked virtual display \(parked.display.displayID) for \(sessionID) (\(reason))")
+        Log.info("released parked virtual display \(parked.display.displayID) for \(key) (\(reason))")
     }
 
     func releaseAllParkedDisplays(captureSnapshots: Bool? = nil) {
         guard !parkedDisplays.isEmpty else { return }
-        for sessionID in Array(parkedDisplays.keys) {
-            releaseParkedDisplay(for: sessionID, captureSnapshot: captureSnapshots, reason: "release-all")
+        for key in Array(parkedDisplays.keys) {
+            releaseParkedDisplay(forKey: key, captureSnapshot: captureSnapshots, reason: "release-all")
         }
     }
 
     private func parkOrReleaseStoppedDisplay(for session: DeviceSession, mode parkMode: ParkMode) {
+        let key = Self.canonicalDisplayKey(for: session.id)
         switch parkMode {
         case .release:
             _ = session.sender.stop(preservingVirtualDisplay: false)
-            if let existing = parkedDisplays.removeValue(forKey: session.id) {
+            if let existing = parkedDisplays.removeValue(forKey: key) {
                 existing.releaseTask?.cancel()
             }
         case .shortGrace:
             if let kept = session.sender.stop(preservingVirtualDisplay: true) {
-                parkDisplay(kept, for: session.id,
+                parkDisplay(kept, forKey: key,
                             identityOffset: session.sender.currentIdentityOffset,
                             deviceName: session.name,
                             autoReleaseAfter: Self.shortParkGraceSeconds)
@@ -933,7 +1184,7 @@ final class SenderController: ObservableObject {
             }
         case .permanent:
             if let kept = session.sender.stop(preservingVirtualDisplay: true) {
-                parkDisplay(kept, for: session.id,
+                parkDisplay(kept, forKey: key,
                             identityOffset: session.sender.currentIdentityOffset,
                             deviceName: session.name,
                             autoReleaseAfter: nil)
@@ -995,6 +1246,7 @@ final class SenderController: ObservableObject {
         guard self.session(for: session.id) === session else { return }
         parkOrReleaseStoppedDisplay(for: session, mode: parkMode ?? defaultParkMode)
         sessions.removeAll { $0.id == session.id }
+        syncAndroidUSBIgnoredSerials()
     }
 
     /// Mode/quality apply per-pipeline at construction — rebuild every session.
@@ -1057,7 +1309,7 @@ final class SenderController: ObservableObject {
                 name: device.name
                     ?? twin.flatMap(serviceName)
                     ?? session(for: usbTarget.sessionID)?.deviceKind
-                    ?? "iPhone / iPad",
+                    ?? label(for: usbTarget),
                 usbTarget: usbTarget,
                 wifiTarget: twin.map { .wifi($0) }))
         }
@@ -1153,7 +1405,24 @@ final class PermissionMonitor: ObservableObject {
 
 struct ContentView: View {
     @ObservedObject var controller: SenderController
+    @ObservedObject private var androidUSB: AndroidUSB
     @StateObject private var permissions = PermissionMonitor()
+    #if canImport(Sparkle)
+    // Optional so the view still compiles/previews without an updater (e.g.
+    // if Sparkle ever fails to start); the button just disables itself then.
+    let updater: SPUStandardUpdaterController?
+
+    init(controller: SenderController, updater: SPUStandardUpdaterController? = nil) {
+        self.controller = controller
+        self.androidUSB = controller.androidUSB
+        self.updater = updater
+    }
+    #else
+    init(controller: SenderController) {
+        self.controller = controller
+        self.androidUSB = controller.androidUSB
+    }
+    #endif
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1165,13 +1434,13 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("OpenDisplay")
                         .font(.title3.bold())
-                    Text("安卓平板扩展屏 · USB 自动连接与恢复")
+                    Text("Your iPads, iPhones and Macs as extra displays")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
                 if controller.running {
-                    Button("全部断开") { controller.disconnectAll() }
+                    Button("Disconnect All") { controller.disconnectAll() }
                         .controlSize(.large)
                 }
             }
@@ -1181,13 +1450,61 @@ struct ContentView: View {
 
             // Settings
             Form {
-                AndroidUSBSection(controller: controller, usb: controller.androidUSB)
-
-                Section("其他设备 · Wi-Fi / Apple USB") {
-                    if controller.deviceEntries.isEmpty {
-                        Text("尚未发现其他设备。在同一局域网打开接收端，或通过 USB 连接 Apple 设备。")
+                Section("Devices") {
+                    if controller.deviceEntries.isEmpty && androidUSB.devices.isEmpty && androidUSB.issue == nil {
+                        Text("No devices found — plug one in via USB, or open the OpenDisplay app on a device on this WiFi network.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+                    if let issue = androidUSB.issue {
+                        HStack(alignment: .firstTextBaseline) {
+                            Label(issue, systemImage: "exclamationmark.triangle")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("选择 adb…") {
+                                let panel = NSOpenPanel()
+                                panel.message = "选择 Android platform-tools 中的 adb 可执行文件"
+                                panel.canChooseDirectories = false
+                                if panel.runModal() == .OK, let url = panel.url {
+                                    UserDefaults.standard.set(url.path, forKey: "androidADBPath")
+                                    androidUSB.refresh()
+                                }
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    ForEach(androidUSB.devices) { device in
+                        let sid = "android:\(device.id)"
+                        if let session = controller.session(for: sid) {
+                            SessionRow(title: device.name, session: session, controller: controller)
+                        } else {
+                            HStack(alignment: .firstTextBaseline) {
+                                Circle()
+                                    .fill(.secondary.opacity(0.5))
+                                    .frame(width: 9, height: 9)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(device.name)
+                                    Text("USB (ADB) · \(device.message)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                                Spacer()
+                                if controller.hasParkedDisplay(for: sid) {
+                                    Button("释放扩展屏") {
+                                        controller.releaseParkedDisplay(for: sid)
+                                    }
+                                    .controlSize(.small)
+                                }
+                                if device.compatible && device.state == "device" {
+                                    Button("Connect") {
+                                        controller.reconnectAndroid(device.id)
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
                     }
                     ForEach(controller.deviceEntries) { entry in
                         if let session = controller.session(for: entry) {
@@ -1208,8 +1525,15 @@ struct ContentView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
+                                if let target = entry.preferredTarget,
+                                   controller.hasParkedDisplay(for: target.sessionID) {
+                                    Button("释放扩展屏") {
+                                        controller.releaseParkedDisplay(for: target.sessionID)
+                                    }
+                                    .controlSize(.small)
+                                }
                                 if let target = entry.preferredTarget {
-                                    Button("连接") {
+                                    Button("Connect") {
                                         controller.connect(to: target, userInitiated: true)
                                     }
                                     .controlSize(.small)
@@ -1219,9 +1543,9 @@ struct ContentView: View {
                     }
                 }
 
-                Picker("显示模式", selection: $controller.mode) {
-                    Text("扩展屏").tag(CaptureMode.extend)
-                    Text("镜像").tag(CaptureMode.mirror)
+                Picker("Mode", selection: $controller.mode) {
+                    Text("Extend").tag(CaptureMode.extend)
+                    Text("Mirror").tag(CaptureMode.mirror)
                 }
                 .pickerStyle(.segmented)
                 .onChange(of: controller.mode) { controller.restartAll() }
@@ -1234,7 +1558,7 @@ struct ContentView: View {
                 .help("「释放并恢复窗口」会在断开后短保活 15 秒，超时或手动断开时记录窗口位置并释放虚拟屏，重连自动还原窗口；「保留虚拟屏」会一直保留直至手动释放。")
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Picker("画质", selection: $controller.quality) {
+                    Picker("Quality", selection: $controller.quality) {
                         ForEach(StreamQuality.allCases, id: \.self) { q in
                             Text(q.label).tag(q)
                         }
@@ -1246,7 +1570,7 @@ struct ContentView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Picker("显示位置", selection: $controller.presentation) {
+                    Picker("Show app in", selection: $controller.presentation) {
                         ForEach(AppPresentation.allCases, id: \.self) { p in
                             Text(p.label).tag(p)
                         }
@@ -1258,7 +1582,7 @@ struct ContentView: View {
                     }
                 }
 
-                LabeledContent("屏幕排列") {
+                LabeledContent("Display layout") {
                     HStack(spacing: 8) {
                         if !controller.parkedDisplays.isEmpty {
                             Button("释放保留屏 (\(controller.parkedDisplays.count))") {
@@ -1266,7 +1590,7 @@ struct ContentView: View {
                             }
                             .controlSize(.small)
                         }
-                        Button("调整屏幕位置…") {
+                        Button("Arrange Displays…") {
                             if let url = URL(string: "x-apple.systempreferences:com.apple.Displays-Settings.extension") {
                                 NSWorkspace.shared.open(url)
                             }
@@ -1276,28 +1600,31 @@ struct ContentView: View {
                 }
                 .help("Opens System Settings → Displays, where you can position the extended displays relative to your Mac screen (Arrange…). Each device shows up as its own display, named after the device.")
 
-                Section("系统权限") {
+                Section("Permissions") {
                     permissionRow(
-                        "屏幕录制",
+                        "Screen Recording",
                         granted: permissions.screenRecording,
-                        help: "用于将 Mac 屏幕传送到平板。",
+                        help: "Required to capture the display.",
                         anchor: "Privacy_ScreenCapture",
                         request: { permissions.requestScreenRecording() }
                     )
                     permissionRow(
-                        "辅助功能",
+                        "Accessibility",
                         granted: permissions.accessibility,
-                        help: "用于接收平板的触摸操作。",
+                        help: "Required for touch input from the device, and to share this Mac's mouse and keyboard with a receiving Mac.",
                         anchor: "Privacy_Accessibility",
                         request: { permissions.requestAccessibility() }
                     )
                     // macOS offers no API to query Local Network access, so
-                    // infer from discovery results and let the user check.
+                    // infer from discovery: a blocked browse is a definite no,
+                    // an empty one may just mean no receiver is open.
                     permissionRow(
-                        "本地网络（Wi-Fi）",
+                        "Local Network",
                         granted: !controller.discovered.isEmpty,
-                        uncertain: controller.discovered.isEmpty,
-                        help: "Wi-Fi 连接需要此权限；USB 连接无需依赖局域网发现。请在系统设置中允许本地网络访问。",
+                        uncertain: controller.discovered.isEmpty && !controller.localNetworkDenied,
+                        help: controller.localNetworkDenied
+                            ? "Off for OpenDisplay on this Mac, so WiFi mode finds no devices. Allow OpenDisplay under Privacy & Security → Local Network."
+                            : "Required for WiFi mode. If no device appears in the Devices list, allow OpenDisplay under Privacy & Security → Local Network on this Mac AND on the device — and keep the OpenDisplay app open there.",
                         anchor: "Privacy_LocalNetwork"
                     )
                 }
@@ -1315,24 +1642,29 @@ struct ContentView: View {
                     .fill(controller.running ? .green : .secondary.opacity(0.5))
                     .frame(width: 9, height: 9)
                 Text(controller.running
-                     ? "\(controller.sessions.count) 个连接会话"
-                     : "等待设备")
+                     ? "\(controller.sessions.count) device\(controller.sessions.count == 1 ? "" : "s") connected"
+                     : "Idle")
                     .font(.callout)
                     .lineLimit(1)
                 Spacer()
                 // Support affordance: bug reports are much easier to act on
                 // with the log attached, and users shouldn't have to be told a
                 // filesystem path to find it.
-                Button("日志") { Log.revealInFinder() }
+                Button("Logs") { Log.revealInFinder() }
                     .controlSize(.small)
                     .help("Reveal the OpenDisplay log files in Finder")
-                Button("退出") { NSApp.terminate(nil) }
+                #if canImport(Sparkle)
+                if let updater {
+                    CheckForUpdatesView(updater: updater)
+                }
+                #endif
+                Button("Quit") { NSApp.terminate(nil) }
                     .controlSize(.small)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
         }
-        .frame(width: 520, height: 680)
+        .frame(width: 460, height: 600)
     }
 
     @ViewBuilder
@@ -1354,11 +1686,11 @@ struct ContentView: View {
             Spacer()
             if uncertain || !granted {
                 if let request {
-                    Button("授权…") { request() }
+                    Button("Grant…") { request() }
                         .controlSize(.small)
                         .help("Ask macOS for this permission. If the system dialog was already dismissed once, this registers the app under \(title) in System Settings — flip the toggle there.")
                 }
-                Button("系统设置") {
+                Button("Open Settings") {
                     PermissionMonitor.openPrivacyPane(anchor)
                 }
                 .controlSize(.small)
@@ -1403,7 +1735,7 @@ struct SessionRow: View {
             // A live session recovers on its own (liveness watchdog, redial,
             // transport failover), so only a failed start gets a button.
             if session.failed {
-                Button("重试") { controller.retry(session) }
+                Button("Retry") { controller.retry(session) }
                     .controlSize(.small)
                     .help("Start this connection over")
             }
@@ -1433,7 +1765,7 @@ struct SessionRow: View {
                     DisplaySizePicker(session: session)
                 }
             }
-            Button("断开") { controller.disconnect(session) }
+            Button("Disconnect") { controller.disconnect(session) }
                 .controlSize(.small)
         }
     }

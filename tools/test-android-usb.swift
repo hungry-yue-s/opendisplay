@@ -120,6 +120,33 @@ struct AndroidUSBChecks {
             _ = try await AndroidUSB.run(URL(fileURLWithPath: "/bin/sleep"), arguments: ["10"], timeout: 0.1)
             preconditionFailure("timeout must throw")
         } catch { check(Date().timeIntervalSince(start) < 3, "hung command is terminated within its timeout") }
+
+        // Coexistence checks: never invoke adb when adb server isn't running, ignore AOA-active serials,
+        // and recognize official app.opendisplay.android package.
+        defaults.removeObject(forKey: "autostart")
+        let idleADB = FakeADB()
+        var serverUp = false
+        let idleUSB = AndroidUSB(defaults: defaults, command: idleADB.run, isServerRunning: { serverUp })
+        var idleUnavailable: [String] = []
+        idleUSB.onUnavailable = { idleUnavailable.append($0) }
+        await idleUSB.pollOnce()
+        check(idleADB.calls.isEmpty, "idle adb server triggers zero adb subprocesses")
+
+        serverUp = true
+        idleUSB.ignoredSerials = ["pad"]
+        await idleUSB.pollOnce()
+        check(idleUSB.devices.isEmpty && !idleADB.calls.contains { $0.prefix(2) == ["-s", "pad"] },
+              "ignoredSerials prevents ADB from claiming AOA-served tablet")
+
+        idleUSB.ignoredSerials = []
+        await idleUSB.pollOnce()
+        check(idleADB.calls.contains { $0 == ["-s", "pad", "shell", "am", "start", "-n", "app.opendisplay.android/.ui.MainActivity"] },
+              "official app.opendisplay.android package is detected and launched")
+        serverUp = false
+        await idleUSB.pollOnce()
+        check(idleUnavailable == ["pad"] && idleUSB.devices.isEmpty,
+              "stopping adb server tears down ADB fallback cleanly without spawning adb")
+
         print("\(count) Android USB checks passed")
     }
 }

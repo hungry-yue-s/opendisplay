@@ -2,25 +2,62 @@ import CoreGraphics
 import XCTest
 
 final class OriginRestoreTests: XCTestCase {
-    private let t0 = Date(timeIntervalSinceReferenceDate: 1_000)
-    private let saved = CGPoint(x: -2_242, y: 1_155)
+    private let saved = CGPoint(x: -424, y: -1_152)
     private let macDefault = CGPoint(x: 1_512, y: 0)
+    private let t0 = Date(timeIntervalSinceReferenceDate: 0)
 
-    func testDelayedFirstTickStartsWindowOnFirstTick() {
+    func testRestoresSavedOriginOverMacOSDefault() {
         var restore = OriginRestore(target: saved)
 
-        // A 10s WindowServer stall must not expire the 6s restore window before
-        // the first tick ever runs (#392).
-        XCTAssertEqual(restore.tick(origin: macDefault, now: t0 + 10), .apply(saved))
+        XCTAssertEqual(restore.tick(origin: macDefault, now: t0), .apply(saved))
         restore.settled(at: saved)
-        XCTAssertEqual(restore.tick(origin: saved, now: t0 + 14), .none)
-        XCTAssertEqual(restore.tick(origin: saved, now: t0 + 20), .none)
+        XCTAssertEqual(restore.tick(origin: saved, now: t0 + 2), .none)
+        XCTAssertEqual(restore.tick(origin: saved, now: t0 + 10), .none)
     }
 
-    func testMacOSRestoreInsideWindowIsOverridden() {
+    /// #390: after sleep, a mode change blocked the tick for 10 s. The first
+    /// tick then ran past a window measured from creation, and macOS's
+    /// default spot was saved as if the user had dragged the display there.
+    func testStalledFirstTickStillRestoresInsteadOfReporting() {
         var restore = OriginRestore(target: saved)
-        XCTAssertEqual(restore.tick(origin: saved, now: t0), .none)
-        XCTAssertEqual(restore.tick(origin: macDefault, now: t0 + 3), .apply(saved))
+
+        let firstTick = t0 + 10
+        XCTAssertEqual(restore.tick(origin: macDefault, now: firstTick), .apply(saved))
+        restore.settled(at: saved)
+        XCTAssertEqual(restore.tick(origin: saved, now: firstTick + 7), .none)
+    }
+
+    func testWindowThatNeverLandedDoesNotPersistTheDefault() {
+        var restore = OriginRestore(target: saved)
+
+        // Every apply failed (no settled(at:)), then the window ran out.
+        XCTAssertEqual(restore.tick(origin: macDefault, now: t0), .apply(saved))
+        XCTAssertEqual(restore.tick(origin: macDefault, now: t0 + 7), .none)
+        // A later move is still the user's.
+        let dragged = CGPoint(x: -1_512, y: 32)
+        XCTAssertEqual(restore.tick(origin: dragged, now: t0 + 9), .report(dragged))
+    }
+
+    /// #203: a WindowServer snap is system state. Adopting it must neither
+    /// re-apply every tick nor be saved once the window closes.
+    func testSnapIsAdoptedAndNeverReported() {
+        var restore = OriginRestore(target: saved)
+        let snapped = CGPoint(x: -424, y: -1_100)
+
+        XCTAssertEqual(restore.tick(origin: macDefault, now: t0), .apply(saved))
+        restore.settled(at: snapped)
+        XCTAssertEqual(restore.tick(origin: snapped, now: t0 + 2), .none)
+        XCTAssertEqual(restore.tick(origin: snapped, now: t0 + 10), .none)
+    }
+
+    /// A failed configuration leaves the display where macOS put it. That
+    /// spot is adopted, not saved over the device's placement.
+    func testFailedApplyIsNotReportedAfterWindow() {
+        var restore = OriginRestore(target: saved)
+
+        XCTAssertEqual(restore.tick(origin: macDefault, now: t0), .apply(saved))
+        restore.settled(at: macDefault)
+        XCTAssertEqual(restore.tick(origin: macDefault, now: t0 + 10), .none)
     }
 
     func testDragAfterWindowIsReported() {
@@ -32,7 +69,14 @@ final class OriginRestoreTests: XCTestCase {
         XCTAssertEqual(restore.tick(origin: dragged, now: t0 + 9), .none)
     }
 
-    func testFirstContactReportsInitialSpot() {
+    func testMacOSRestoreInsideWindowIsOverridden() {
+        var restore = OriginRestore(target: saved)
+        XCTAssertEqual(restore.tick(origin: saved, now: t0), .none)
+        // macOS applies its own stale record a few seconds after creation.
+        XCTAssertEqual(restore.tick(origin: macDefault, now: t0 + 3), .apply(saved))
+    }
+
+    func testFirstContactReportsTheInitialSpot() {
         var restore = OriginRestore(target: nil)
 
         XCTAssertEqual(restore.tick(origin: macDefault, now: t0), .report(macDefault))
@@ -45,18 +89,10 @@ final class OriginRestoreTests: XCTestCase {
 
         let resized = CGPoint(x: -198, y: -1_152)
         restore.rearm(at: resized)
+        // Next tick is late, but the window starts there.
         XCTAssertEqual(restore.tick(origin: macDefault, now: t0 + 30), .apply(resized))
         restore.settled(at: resized)
         XCTAssertEqual(restore.tick(origin: resized, now: t0 + 40), .none)
-    }
-
-    func testFailedApplyWindowExpiryDoesNotReportMacDefault() {
-        var restore = OriginRestore(target: saved)
-        XCTAssertEqual(restore.tick(origin: macDefault, now: t0), .apply(saved))
-        // Never settled; once 6s pass, the OS spot becomes baseline without
-        // emitting .report.
-        XCTAssertEqual(restore.tick(origin: macDefault, now: t0 + 7), .none)
-        XCTAssertEqual(restore.tick(origin: macDefault, now: t0 + 9), .none)
     }
 
     func testResetTargetAfterTopologyChangeEnforcesWithoutReportingOnExpiry() {
@@ -66,7 +102,6 @@ final class OriginRestoreTests: XCTestCase {
         let fourDisplaySpot = CGPoint(x: -2_242, y: 1_155)
         restore.resetTarget(fourDisplaySpot)
         XCTAssertEqual(restore.tick(origin: macDefault, now: t0 + 1), .apply(fourDisplaySpot))
-        // Even if enforcement didn't settle before window expiry, it won't report macDefault.
         XCTAssertEqual(restore.tick(origin: macDefault, now: t0 + 8), .none)
     }
 

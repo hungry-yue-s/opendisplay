@@ -84,7 +84,64 @@ struct DisplayArrangementChecks {
             "overlapping legacy placement is rejected"
         )
 
-        // 5. OriginRestore checks
+        // 5. Upstream fits / live resize compatibility checks
+        let folded = CGSize(width: 698, height: 1_016)
+        check(
+            DisplayArrangement.fits(CGRect(origin: CGPoint(x: -698, y: 0), size: folded), among: [main]),
+            "fits accepts flush left arrangement"
+        )
+        check(
+            !DisplayArrangement.fits(CGRect(origin: CGPoint(x: -699, y: 0), size: folded), among: [main]),
+            "fits rejects disconnected gap"
+        )
+        let staleOther = CGRect(x: 3_560, y: 0, width: 2_852, height: 2_006)
+        let currentLive = CGRect(x: 1_512, y: 290, width: 1_002, height: 1_426)
+        check(
+            DisplayArrangement.origin(for: folded, saved: staleOther, side: nil,
+                                      main: main, others: [main], current: currentLive)
+                == CGPoint(x: 1_512, y: 290),
+            "live resize keeps display where it sits when saved layout doesn't fit"
+        )
+
+        // 6. Peer display atomic restoration checks
+        let liveShoved: [(id: CGDirectDisplayID, bounds: CGRect)] = [
+            (1, main),
+            (2, CGRect(x: -4_608, y: -537, width: 3_008, height: 1_692)),
+            (5, CGRect(x: -6_048, y: -1_030, width: 1_440, height: 2_560)),
+        ]
+        let savedPeers: [CGDirectDisplayID: CGPoint] = [
+            2: ext4K.origin,
+            5: extVert.origin,
+        ]
+        let peerMoves = DisplayArrangement.peerMovesToRestore(
+            placing: CGRect(origin: CGPoint(x: -2_242, y: 1_155), size: tabletSize),
+            livePeers: liveShoved,
+            savedPeerOrigins: savedPeers)
+        check(peerMoves.count == 2
+              && peerMoves.contains { $0.id == 2 && $0.origin == ext4K.origin }
+              && peerMoves.contains { $0.id == 5 && $0.origin == extVert.origin },
+              "shoved peers (id=2, id=5) are queued for atomic restoration")
+        check(
+            DisplayArrangement.peerMovesToRestore(
+                placing: CGRect(origin: CGPoint(x: -1_600, y: 0), size: tabletSize),
+                livePeers: liveShoved,
+                savedPeerOrigins: savedPeers).isEmpty,
+            "peer moves are skipped when target overlaps restored peers"
+        )
+        let liveUnshoved: [(id: CGDirectDisplayID, bounds: CGRect)] = [
+            (1, main),
+            (2, ext4K),
+            (5, extVert),
+        ]
+        check(
+            DisplayArrangement.peerMovesToRestore(
+                placing: CGRect(origin: CGPoint(x: -2_242, y: 1_155), size: tabletSize),
+                livePeers: liveUnshoved,
+                savedPeerOrigins: savedPeers).isEmpty,
+            "no peer moves emitted when peers are already at saved origins"
+        )
+
+        // 7. OriginRestore checks
         let t0 = Date(timeIntervalSinceReferenceDate: 1_000)
         let savedSpot = CGPoint(x: -2_242, y: 1_155)
         let macDefault = CGPoint(x: 1_512, y: 0)

@@ -17,7 +17,7 @@ info = {
     'CFBundleIdentifier': 'com.peetzweg.opensidecar.mac.debug',
     'CFBundleName': 'OpenDisplay', 'CFBundleDisplayName': 'OpenDisplay',
     'CFBundleExecutable': 'OpenDisplay', 'CFBundlePackageType': 'APPL',
-    'CFBundleShortVersionString': '1.25.0-usb.1', 'CFBundleVersion': '1',
+    'CFBundleShortVersionString': '1.33.0-local.1', 'CFBundleVersion': '1',
     'CFBundleIconFile': 'AppIcon', 'LSMinimumSystemVersion': '14.0',
     'NSPrincipalClass': 'NSApplication', 'LSUIElement': True,
     'NSLocalNetworkUsageDescription': '连接同一局域网的 OpenDisplay 接收端。',
@@ -30,7 +30,16 @@ for size in [16, 32, 128, 256, 512]:
         name = f'icon_{size}x{size}' + ('@2x' if scale == 2 else '') + '.png'
         (pathlib.Path('build/OpenDisplay.iconset')/name).write_bytes(source.read_bytes())
 PY
-iconutil -c icns build/OpenDisplay.iconset -o "$APP/Contents/Resources/AppIcon.icns"
+if command -v xcrun >/dev/null && xcrun --find actool >/dev/null 2>&1; then
+  xcrun actool Mac/Assets.xcassets \
+    --compile "$APP/Contents/Resources" \
+    --platform macosx \
+    --minimum-deployment-target 14.0 \
+    --app-icon AppIcon \
+    --output-partial-info-plist build/assetcatalog-info.plist >/dev/null
+else
+  iconutil -c icns build/OpenDisplay.iconset -o "$APP/Contents/Resources/AppIcon.icns"
+fi
 cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
 codesign --force --sign - \
   --requirements '=designated => identifier "com.peetzweg.opensidecar.mac.debug"' \

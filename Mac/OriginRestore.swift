@@ -29,6 +29,8 @@ struct OriginRestore {
     private var deadline: Date?
     private var lastObserved: CGPoint?
 
+    var isEnforcing: Bool { target != nil }
+
     init(target: CGPoint?) {
         self.target = target
     }
