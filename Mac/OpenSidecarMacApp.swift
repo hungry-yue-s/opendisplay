@@ -39,7 +39,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         Task { @MainActor in
             let controller = SenderController.shared
-            controller.sessions.forEach { $0.sender.stop() }
+            let shouldCapture = controller.disconnectDisplayPolicy == .restoreWindows
+            if shouldCapture {
+                for session in controller.sessions {
+                    if let displayID = session.sender.activeVirtualDisplayID {
+                        controller.captureWindowSnapshot(for: displayID, sessionID: session.id)
+                    }
+                }
+            }
+            controller.releaseAllParkedDisplays(captureSnapshots: shouldCapture)
+            controller.sessions.forEach { $0.sender.stop(preservingVirtualDisplay: false) }
             await controller.androidUSB.shutdown()
             sender.reply(toApplicationShouldTerminate: true)
         }
@@ -193,9 +202,35 @@ final class DeviceSession: ObservableObject, Identifiable {
     }
 }
 
+enum DisconnectDisplayPolicy: String, CaseIterable {
+    case restoreWindows
+    case keepVirtualDisplay
+    case releaseImmediately
+
+    var label: String {
+        switch self {
+        case .restoreWindows: return "释放并恢复窗口"
+        case .keepVirtualDisplay: return "保留虚拟屏"
+        case .releaseImmediately: return "直接释放"
+        }
+    }
+}
+
+struct ParkedVirtualDisplay {
+    let display: VirtualDisplay
+    let identityOffset: UInt32
+    let deviceName: String
+    let releaseTask: Task<Void, Never>?
+}
+
 @MainActor
 final class SenderController: ObservableObject {
     static let shared = SenderController()
+    static let shortParkGraceSeconds: TimeInterval = 15
+
+    private enum ParkMode {
+        case release, shortGrace, permanent
+    }
 
     @Published var presentation = AppPresentation(
         rawValue: UserDefaults.standard.string(forKey: "presentation") ?? "") ?? .dock {
@@ -209,6 +244,7 @@ final class SenderController: ObservableObject {
     }
 
     @Published var sessions: [DeviceSession] = []
+    @Published private(set) var parkedDisplays: [String: ParkedVirtualDisplay] = [:]
     @Published var discovered: [NWBrowser.Result] = []
     @Published var usbDevices: [UsbmuxDevice] = []
     let androidUSB = AndroidUSB()
@@ -220,6 +256,29 @@ final class SenderController: ObservableObject {
     @Published var mode = CaptureMode(rawValue: UserDefaults.standard.string(forKey: "mode") ?? "") ?? .extend
     @Published var quality = StreamQuality(rawValue: UserDefaults.standard.string(forKey: "quality") ?? "") ?? .best {
         didSet { UserDefaults.standard.set(quality.rawValue, forKey: "quality") }
+    }
+    @Published var disconnectDisplayPolicy = DisconnectDisplayPolicy(
+        rawValue: UserDefaults.standard.string(forKey: "disconnectDisplayPolicy") ?? "") ?? .restoreWindows {
+        didSet {
+            UserDefaults.standard.set(disconnectDisplayPolicy.rawValue, forKey: "disconnectDisplayPolicy")
+            switch disconnectDisplayPolicy {
+            case .releaseImmediately:
+                releaseAllParkedDisplays(captureSnapshots: false)
+            case .restoreWindows:
+                for (id, parked) in parkedDisplays where parked.releaseTask == nil {
+                    releaseParkedDisplay(for: id, captureSnapshot: true, reason: "policy switch")
+                }
+            case .keepVirtualDisplay:
+                for (id, parked) in parkedDisplays where parked.releaseTask != nil {
+                    parked.releaseTask?.cancel()
+                    parkedDisplays[id] = ParkedVirtualDisplay(
+                        display: parked.display,
+                        identityOffset: parked.identityOffset,
+                        deviceName: parked.deviceName,
+                        releaseTask: nil)
+                }
+            }
+        }
     }
 
     var running: Bool { !sessions.isEmpty }
@@ -652,8 +711,12 @@ final class SenderController: ObservableObject {
         let name = label(for: target)
         let sender = MacSender(transport: transport, name: name, mode: mode,
                                quality: quality, displaySerial: Self.displaySerial(for: id),
-                               identityOffset: identityOffset(for: id),
+                               identityOffset: parkedDisplays[id]?.identityOffset ?? identityOffset(for: id),
                                awaitingWake: awaitingWake)
+        sender.claimExistingVirtualDisplay = { [weak self] in
+            guard let self, self.mode == .extend else { return nil }
+            return self.claimParkedDisplay(for: id)
+        }
         let session = DeviceSession(id: id, target: target, name: name, sender: sender)
         if case .wifi(let result) = target {
             session.wifiServiceName = serviceName(of: result)
@@ -712,17 +775,36 @@ final class SenderController: ObservableObject {
         sender.onCaptureStoppedByUser = { [weak self, weak session] in
             // The user stopped the capture in the system UI — same intent as
             // the in-app Disconnect, so it also opts the device out of
-            // auto-connect (or the next browse event would resurrect it).
+            // auto-connect (or the next browse event would resurrect it) and
+            // tears down any virtual display without restoring.
             guard let self, let session, self.session(for: session.id) === session else { return }
             Log.info("session \(session.id) capture stopped via the system UI — honoring as disconnect")
-            self.disconnect(session)
+            self.disconnect(session, immediateRelease: true, captureSnapshot: false)
         }
         sender.onEncoderFailed = { [weak self, weak session] message in
             guard let self, let session, self.session(for: session.id) === session else { return }
             Log.info("session \(session.id) encoder failed — \(message)")
             session.status = "Failed: \(message)"
             session.failed = true
-            session.sender.stop()
+            self.parkOrReleaseStoppedDisplay(for: session, mode: self.defaultParkMode)
+        }
+        sender.onExtendDisplayReady = { [weak self, weak session] displayID, reusedExisting in
+            guard let self, let session, self.session(for: session.id) === session else { return }
+            if reusedExisting {
+                WindowLayoutStore.clear(for: session.id)
+                return
+            }
+            guard self.disconnectDisplayPolicy == .restoreWindows,
+                  let snapshot = WindowLayoutStore.takeValidSnapshot(for: session.id) else { return }
+            Task { @MainActor [weak self, weak session] in
+                try? await Task.sleep(for: .milliseconds(600))
+                guard let self, let session, self.session(for: session.id) === session,
+                      !CGDisplayBounds(displayID).isEmpty else { return }
+                let report = await Task.detached(priority: .userInitiated) {
+                    WindowLayoutManager.restore(snapshot, onto: displayID)
+                }.value
+                Log.info("window layout restore for \(session.id) on display \(displayID): applied \(report.applied)/\(report.matched) (captured \(report.total))")
+            }
         }
         sender.onDisplayIdentityBumped = { [weak session] totalOffset in
             // The sender reports the validated absolute offset — store it
@@ -757,13 +839,111 @@ final class SenderController: ObservableObject {
                 // would keep holding this device's serial, and a parked
                 // live-looking session would swallow every future connect.
                 session.failed = true
-                sender.stop()
+                sender.stop(preservingVirtualDisplay: false)
+            }
+        }
+    }
+
+    private var defaultParkMode: ParkMode {
+        guard mode == .extend else { return .release }
+        switch disconnectDisplayPolicy {
+        case .restoreWindows: return .shortGrace
+        case .keepVirtualDisplay: return .permanent
+        case .releaseImmediately: return .release
+        }
+    }
+
+    func captureWindowSnapshot(for displayID: CGDirectDisplayID, sessionID: String) {
+        switch WindowLayoutManager.capture(displayID: displayID) {
+        case .captured(let snapshot):
+            if snapshot.windows.isEmpty {
+                WindowLayoutStore.clear(for: sessionID)
+                Log.info("window layout snapshot for \(sessionID): 0 windows on display \(displayID) — cleared")
+            } else {
+                WindowLayoutStore.save(snapshot, for: sessionID)
+                Log.info("captured \(snapshot.windows.count) window(s) for \(sessionID) on display \(displayID)")
+            }
+        case .untrusted:
+            Log.info("skipped window layout snapshot for \(sessionID) — Accessibility permission not granted")
+        case .displayUnavailable:
+            break
+        }
+    }
+
+    private func parkDisplay(_ display: VirtualDisplay, for sessionID: String,
+                             identityOffset: UInt32, deviceName: String,
+                             autoReleaseAfter delay: TimeInterval?) {
+        parkedDisplays[sessionID]?.releaseTask?.cancel()
+        let task: Task<Void, Never>? = delay.map { seconds in
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(seconds))
+                guard !Task.isCancelled else { return }
+                self?.releaseParkedDisplay(for: sessionID, captureSnapshot: true, reason: "grace timeout")
+            }
+        }
+        parkedDisplays[sessionID] = ParkedVirtualDisplay(
+            display: display,
+            identityOffset: identityOffset,
+            deviceName: deviceName,
+            releaseTask: task)
+    }
+
+    private func claimParkedDisplay(for sessionID: String) -> (display: VirtualDisplay, identityOffset: UInt32)? {
+        guard let parked = parkedDisplays.removeValue(forKey: sessionID) else { return nil }
+        parked.releaseTask?.cancel()
+        guard !CGDisplayBounds(parked.display.displayID).isEmpty else { return nil }
+        Log.info("claimed parked virtual display \(parked.display.displayID) for \(sessionID)")
+        return (parked.display, parked.identityOffset)
+    }
+
+    func hasParkedDisplay(for sessionID: String) -> Bool {
+        parkedDisplays[sessionID] != nil
+    }
+
+    func releaseParkedDisplay(for sessionID: String, captureSnapshot: Bool? = nil, reason: String = "manual") {
+        guard let parked = parkedDisplays.removeValue(forKey: sessionID) else { return }
+        parked.releaseTask?.cancel()
+        if captureSnapshot ?? (disconnectDisplayPolicy == .restoreWindows) {
+            captureWindowSnapshot(for: parked.display.displayID, sessionID: sessionID)
+        }
+        Log.info("released parked virtual display \(parked.display.displayID) for \(sessionID) (\(reason))")
+    }
+
+    func releaseAllParkedDisplays(captureSnapshots: Bool? = nil) {
+        guard !parkedDisplays.isEmpty else { return }
+        for sessionID in Array(parkedDisplays.keys) {
+            releaseParkedDisplay(for: sessionID, captureSnapshot: captureSnapshots, reason: "release-all")
+        }
+    }
+
+    private func parkOrReleaseStoppedDisplay(for session: DeviceSession, mode parkMode: ParkMode) {
+        switch parkMode {
+        case .release:
+            _ = session.sender.stop(preservingVirtualDisplay: false)
+            if let existing = parkedDisplays.removeValue(forKey: session.id) {
+                existing.releaseTask?.cancel()
+            }
+        case .shortGrace:
+            if let kept = session.sender.stop(preservingVirtualDisplay: true) {
+                parkDisplay(kept, for: session.id,
+                            identityOffset: session.sender.currentIdentityOffset,
+                            deviceName: session.name,
+                            autoReleaseAfter: Self.shortParkGraceSeconds)
+                Log.info("parked virtual display \(kept.displayID) for \(session.id) (\(Int(Self.shortParkGraceSeconds))s grace)")
+            }
+        case .permanent:
+            if let kept = session.sender.stop(preservingVirtualDisplay: true) {
+                parkDisplay(kept, for: session.id,
+                            identityOffset: session.sender.currentIdentityOffset,
+                            deviceName: session.name,
+                            autoReleaseAfter: nil)
+                Log.info("preserved virtual display \(kept.displayID) for \(session.id)")
             }
         }
     }
 
     /// User-initiated disconnect: also opt the device out of auto-connect.
-    func disconnect(_ session: DeviceSession) {
+    func disconnect(_ session: DeviceSession, immediateRelease: Bool = true, captureSnapshot: Bool? = nil) {
         switch session.target {
         case .usb: usbDisabled.insert(session.id)
         case .android(let serial, _): androidUSB.pause(serial)
@@ -777,7 +957,16 @@ final class SenderController: ObservableObject {
         // out too, or auto-connect resurrects the device moments later.
         if session.onUSB, let udid = session.usbUDID { usbDisabled.insert("usb:\(udid)") }
         if let name = session.wifiServiceName { wifiRemembered.remove("wifi:\(name)") }
-        end(session)
+
+        if immediateRelease && disconnectDisplayPolicy != .keepVirtualDisplay {
+            let shouldCapture = captureSnapshot ?? (disconnectDisplayPolicy == .restoreWindows)
+            if shouldCapture, mode == .extend, let displayID = session.sender.activeVirtualDisplayID {
+                captureWindowSnapshot(for: displayID, sessionID: session.id)
+            }
+            end(session, parkMode: .release)
+        } else {
+            end(session)
+        }
     }
 
     func disconnectAll() {
@@ -802,17 +991,24 @@ final class SenderController: ObservableObject {
         androidUSB.retry(serial)
     }
 
-    private func end(_ session: DeviceSession) {
+    private func end(_ session: DeviceSession, parkMode: ParkMode? = nil) {
         guard self.session(for: session.id) === session else { return }
-        session.sender.stop()
+        parkOrReleaseStoppedDisplay(for: session, mode: parkMode ?? defaultParkMode)
         sessions.removeAll { $0.id == session.id }
     }
 
     /// Mode/quality apply per-pipeline at construction — rebuild every session.
     func restartAll() {
-        guard running else { return }
+        guard running else {
+            if mode != .extend { releaseAllParkedDisplays(captureSnapshots: false) }
+            return
+        }
+        if mode != .extend { releaseAllParkedDisplays(captureSnapshots: false) }
         let targets = sessions.map(\.target)
-        sessions.forEach { $0.sender.stop() }
+        let parkMode = defaultParkMode
+        for session in sessions {
+            parkOrReleaseStoppedDisplay(for: session, mode: parkMode)
+        }
         sessions.removeAll()
         targets.forEach { connect(to: $0) }
         autoConnect()   // a rebuilt WiFi session may deserve its cable back
@@ -1030,6 +1226,13 @@ struct ContentView: View {
                 .pickerStyle(.segmented)
                 .onChange(of: controller.mode) { controller.restartAll() }
 
+                Picker("断开时处理", selection: $controller.disconnectDisplayPolicy) {
+                    ForEach(DisconnectDisplayPolicy.allCases, id: \.self) { policy in
+                        Text(policy.label).tag(policy)
+                    }
+                }
+                .help("「释放并恢复窗口」会在断开后短保活 15 秒，超时或手动断开时记录窗口位置并释放虚拟屏，重连自动还原窗口；「保留虚拟屏」会一直保留直至手动释放。")
+
                 VStack(alignment: .leading, spacing: 4) {
                     Picker("画质", selection: $controller.quality) {
                         ForEach(StreamQuality.allCases, id: \.self) { q in
@@ -1056,12 +1259,20 @@ struct ContentView: View {
                 }
 
                 LabeledContent("屏幕排列") {
-                    Button("调整屏幕位置…") {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.Displays-Settings.extension") {
-                            NSWorkspace.shared.open(url)
+                    HStack(spacing: 8) {
+                        if !controller.parkedDisplays.isEmpty {
+                            Button("释放保留屏 (\(controller.parkedDisplays.count))") {
+                                controller.releaseAllParkedDisplays()
+                            }
+                            .controlSize(.small)
                         }
+                        Button("调整屏幕位置…") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.Displays-Settings.extension") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
                 }
                 .help("Opens System Settings → Displays, where you can position the extended displays relative to your Mac screen (Arrange…). Each device shows up as its own display, named after the device.")
 

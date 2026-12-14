@@ -23,10 +23,10 @@ final class VirtualDisplay {
     var pixelsWide: Int { pointsWide * scale }
     var pixelsHigh: Int { pointsHigh * scale }
 
-    private var restoreTarget: CGPoint?
-    private var restoreUntil: Date
-    private var lastReportedOrigin: CGPoint?
-    private let onOriginChange: ((CGPoint, CGSize) -> Void)?
+    private var originRestore: OriginRestore
+    private var lastTopology: String
+    var onOriginChange: ((CGPoint, CGSize, CGDirectDisplayID) -> Void)?
+    var onTopologyChange: ((CGSize, CGDirectDisplayID) -> CGPoint?)?
     /// Called once on the main thread when macOS keeps refusing a 2x target
     /// (or keeps dropping it from the mode list), with the refused size. The
     /// display is then running some other mode, so the owner should resize
@@ -46,7 +46,8 @@ final class VirtualDisplay {
           descriptorMaxPixelsPerAxis: Int, sizeInMillimeters: CGSize,
           serialNum: UInt32 = 0x0001, productID: UInt32 = 0x4F53,
           restoreOrigin: CGPoint? = nil,
-          onOriginChange: ((CGPoint, CGSize) -> Void)? = nil) {
+          onOriginChange: ((CGPoint, CGSize, CGDirectDisplayID) -> Void)? = nil,
+          onTopologyChange: ((CGSize, CGDirectDisplayID) -> CGPoint?)? = nil) {
         self.pointsWide = pointsWide
         self.pointsHigh = pointsHigh
         self.scale = scale < 2 ? 1 : 2
@@ -58,9 +59,10 @@ final class VirtualDisplay {
                                        descriptorMaxPixelsPerAxis,
                                        Self.reservedPixelsPerAxis)
         maxPixelsPerAxis = (maximumPixelsPerAxis + 1) & ~1
-        self.restoreTarget = restoreOrigin
-        self.restoreUntil = restoreOrigin == nil ? .distantPast : Date().addingTimeInterval(6)
+        self.originRestore = OriginRestore(target: restoreOrigin)
+        self.lastTopology = ""
         self.onOriginChange = onOriginChange
+        self.onTopologyChange = onTopologyChange
 
         let descriptor = CGVirtualDisplayDescriptor()
         descriptor.setDispatchQueue(DispatchQueue.main)
@@ -78,6 +80,7 @@ final class VirtualDisplay {
         }
 
         display = CGVirtualDisplay(descriptor: descriptor)
+        self.lastTopology = DisplayArrangement.topologyID(excluding: display.displayID)
 
         settings = CGVirtualDisplaySettings()
         settings.hiDPI = self.scale == 2 ? 1 : 0
@@ -159,9 +162,8 @@ final class VirtualDisplay {
                 // on: a snap is system state, and persisting it as if it were a
                 // user drag is the ratchet #203 is about.
                 let settled = CGDisplayBounds(display.displayID).origin
-                restoreTarget = settled
-                restoreUntil = Date().addingTimeInterval(6)
-                lastReportedOrigin = settled
+                originRestore.rearm(at: settled)
+                lastTopology = DisplayArrangement.topologyID(excluding: display.displayID)
                 Log.info("virtual display \(display.displayID) resized to \(pointsWide)x\(pointsHigh)pt @\(scale)x "
                     + "at (\(Int(origin.x)),\(Int(origin.y))), settled "
                     + "(\(Int(settled.x)),\(Int(settled.y))) (result \(err.rawValue))")
@@ -269,33 +271,33 @@ final class VirtualDisplay {
     private func manageOrigin() {
         let id = display.displayID
         let origin = CGDisplayBounds(id).origin
-        if let target = restoreTarget, Date() < restoreUntil {
-            // Initial arrangement is system state, not a user drag. Mark it
-            // observed so it cannot overwrite the saved device placement
-            // when the restore window expires (#203).
-            guard origin != target else {
-                lastReportedOrigin = origin
-                return
+        let currentSize = CGSize(width: pointsWide, height: pointsHigh)
+        let topology = DisplayArrangement.topologyID(excluding: id)
+        if topology != lastTopology {
+            lastTopology = topology
+            if let target = onTopologyChange?(currentSize, id) {
+                originRestore.resetTarget(target)
+                Log.info("display \(id) topology changed to \(topology) — restoring (\(Int(target.x)),\(Int(target.y)))")
+            } else {
+                originRestore.observe(origin)
+                Log.info("display \(id) topology changed to \(topology) — observing (\(Int(origin.x)),\(Int(origin.y)))")
             }
+        }
+        switch originRestore.tick(origin: origin) {
+        case .none:
+            return
+        case .apply(let target):
             var config: CGDisplayConfigRef?
             guard CGBeginDisplayConfiguration(&config) == .success else { return }
             CGConfigureDisplayOrigin(config, id, Int32(target.x), Int32(target.y))
             let err = CGCompleteDisplayConfiguration(config, .permanently)
-            // WindowServer snaps the requested origin to the nearest valid
-            // arrangement — adopt what it settled on, or every remaining
-            // tick of the window would re-apply against the snap.
-            restoreTarget = CGDisplayBounds(id).origin
-            // A snap is also system state. Keep observing from the settled
-            // point, but only a later origin change may be a user drag.
-            lastReportedOrigin = restoreTarget
+            let settled = CGDisplayBounds(id).origin
+            originRestore.settled(at: settled)
             Log.info("display \(id) origin (\(Int(origin.x)),\(Int(origin.y))) → restored "
                 + "(\(Int(target.x)),\(Int(target.y))), settled "
-                + "(\(Int(restoreTarget!.x)),\(Int(restoreTarget!.y))) (result \(err.rawValue))")
-            return
-        }
-        if origin != lastReportedOrigin {
-            lastReportedOrigin = origin
-            onOriginChange?(origin, CGSize(width: pointsWide, height: pointsHigh))
+                + "(\(Int(settled.x)),\(Int(settled.y))) (result \(err.rawValue))")
+        case .report(let reported):
+            onOriginChange?(reported, currentSize, id)
         }
     }
 

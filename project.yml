@@ -149,6 +149,7 @@ targets:
     sources:
       - MacTests
       - Mac/DisplayArrangement.swift
+      - Mac/OriginRestore.swift
       - Mac/StreamConfiguration.swift
       - Mac/VirtualCanvasSizing.swift
       - Mac/PhoneInfo.swift
@@ -156,6 +157,7 @@ targets:
       - Mac/Log.swift
       - Mac/LogPolicies.swift
       - Mac/EncoderRecoveryPolicy.swift
+      - Mac/WindowLayoutStore.swift
       - Shared/Protocol.swift
       - Shared/DirectCable.swift
       - Shared/LogSnapshot.swift

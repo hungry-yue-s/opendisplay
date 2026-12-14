@@ -37,8 +37,21 @@ struct AndroidUSBSection: View {
                                 .font(.headline)
                             Spacer()
                             if device.compatible && device.state == "device" {
-                                Button("连接") { controller.reconnectAndroid(device.id) }
-                                    .buttonStyle(.borderedProminent)
+                                HStack(spacing: 6) {
+                                    if controller.hasParkedDisplay(for: "android:\(device.id)") {
+                                        Button("释放扩展屏") {
+                                            controller.releaseParkedDisplay(for: "android:\(device.id)")
+                                        }
+                                        .controlSize(.small)
+                                    }
+                                    Button("连接") { controller.reconnectAndroid(device.id) }
+                                        .buttonStyle(.borderedProminent)
+                                }
+                            } else if controller.hasParkedDisplay(for: "android:\(device.id)") {
+                                Button("释放扩展屏") {
+                                    controller.releaseParkedDisplay(for: "android:\(device.id)")
+                                }
+                                .controlSize(.small)
                             }
                         }
                     }
@@ -69,7 +82,14 @@ struct AndroidUSBSection: View {
                     .foregroundStyle(.tint)
             }
         } footer: {
-            Text("插线后自动建立连接；拔线后释放扩展屏，重新插入会自动恢复。主动断开会暂停自动连接。")
+            switch controller.disconnectDisplayPolicy {
+            case .restoreWindows:
+                Text("插线后自动建立连接；拔线后短保活 15 秒，超时或主动断开会自动记录窗口位置并释放扩展屏，下次重连自动还原。")
+            case .keepVirtualDisplay:
+                Text("插线后自动建立连接；断开会保留扩展屏以保持窗口布局，重新插入直接复用，也可手动释放。")
+            case .releaseImmediately:
+                Text("插线后自动建立连接；拔线后立即释放扩展屏，重新插入会自动恢复。主动断开会暂停自动连接。")
+            }
         }
     }
 }

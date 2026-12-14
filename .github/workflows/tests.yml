@@ -30,6 +30,18 @@ jobs:
           swiftc -swift-version 5 Mac/EncoderRecoveryPolicy.swift tools/test-encoder-recovery.swift -o build/test-encoder-recovery
           build/test-encoder-recovery
 
+      - name: Display arrangement & origin restore checks
+        run: |
+          mkdir -p build
+          swiftc -swift-version 5 Mac/DisplayArrangement.swift Mac/OriginRestore.swift tools/test-display-arrangement.swift -o build/test-display-arrangement
+          build/test-display-arrangement
+
+      - name: Window layout snapshot & restore checks
+        run: |
+          mkdir -p build
+          swiftc -swift-version 5 Mac/WindowLayoutStore.swift tools/test-window-layout.swift -o build/test-window-layout
+          build/test-window-layout
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

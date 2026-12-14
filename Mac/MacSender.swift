@@ -71,11 +71,17 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // not a delta — repeated bumps in one session must not accumulate into
     // an offset nothing ever validated.
     @MainActor var onDisplayIdentityBumped: ((UInt32) -> Void)?
+    // Invoked when setupExtend actually receives a hello and can adopt a
+    // short-parked display from the controller.
+    var claimExistingVirtualDisplay: (@MainActor () -> (display: VirtualDisplay, identityOffset: UInt32)?)?
+    // Fired once extend capture is live on `displayID`, with `reusedExisting`.
+    @MainActor var onExtendDisplayReady: ((CGDirectDisplayID, Bool) -> Void)?
 
     private var stream: SCStream?
     private var encoder: VTCompressionSession?
     private var connection: NWConnection?
     private var virtualDisplay: VirtualDisplay?
+    var activeVirtualDisplayID: CGDirectDisplayID? { virtualDisplay?.displayID }
     private let queue = DispatchQueue(label: "sender.video")
     private let startCode: [UInt8] = [0, 0, 0, 1]
 
@@ -94,6 +100,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // identity is validated, so a rotation rebuild doesn't re-probe the
     // poisoned one.
     private var baseIdentityOffset: UInt32
+    var currentIdentityOffset: UInt32 { baseIdentityOffset }
 
     // ── Encoder parallelism limiter ─────────────────────────────────────────
     //
@@ -353,7 +360,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     init(transport: SenderTransport, name: String, mode: CaptureMode,
          quality: StreamQuality = .best, displaySerial: UInt32 = 0x0001,
-         identityOffset: UInt32 = 0, awaitingWake: Bool = false) {
+         identityOffset: UInt32 = 0, awaitingWake: Bool = false,
+         existingVirtualDisplay: VirtualDisplay? = nil) {
         self.transport = transport
         self.endpointName = name
         self.mode = mode
@@ -361,6 +369,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         self.displaySerial = displaySerial
         self.baseIdentityOffset = identityOffset
         self.awaitingWake = awaitingWake
+        self.virtualDisplay = existingVirtualDisplay
         super.init()
     }
 
@@ -748,6 +757,46 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             : "legacy \(info.pixelsWide)x\(info.pixelsHigh) @\(info.scale)x"))
         noteInvalidPanel(info)
 
+        let arrangementKey = info.id ?? String(format: "serial-%08x", displaySerial)
+
+        if virtualDisplay == nil, let claim = claimExistingVirtualDisplay {
+            if let claimed = await claim() {
+                if stopped {
+                    _ = await MainActor.run { claimed.display }
+                    throw CancellationError()
+                }
+                virtualDisplay = claimed.display
+                baseIdentityOffset = claimed.identityOffset
+            }
+        }
+
+        if let existing = virtualDisplay {
+            if !CGDisplayBounds(existing.displayID).isEmpty {
+                Log.info("reusing existing virtual display \(existing.displayID)")
+                await MainActor.run {
+                    guard !self.stopped, self.virtualDisplay === existing else { return }
+                    self.bindDisplayCallbacks(existing, arrangementKey: arrangementKey)
+                }
+                do {
+                    if try await resizeExistingDisplay(for: info) {
+                        if UserDefaults.standard.bool(forKey: "testPattern") {
+                            let id = existing.displayID
+                            Task { @MainActor in TestPattern.show(on: id) }
+                        }
+                        let readyID = existing.displayID
+                        Task { @MainActor in self.onExtendDisplayReady?(readyID, true) }
+                        return
+                    }
+                } catch {
+                    if error is CancellationError { throw error }
+                    let nsError = error as NSError
+                    if nsError.domain == "MacSender", nsError.code == 4 { throw error }
+                    Log.info("existing virtual display \(existing.displayID) reuse failed (\(error)) — creating a fresh display")
+                }
+            }
+            if virtualDisplay === existing { virtualDisplay = nil }
+        }
+
         // The desktop comes from `DesktopPolicy` (2x HiDPI for Retina-like
         // panels, 1x otherwise). Large modes are applied only after a
         // conservative bootstrap mode is online; some saved macOS display
@@ -782,7 +831,6 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // the serial-keyed memory macOS keeps starts from scratch whenever
         // the serial changes. Old receivers without an id fall back to the
         // session serial, which is at least orientation-stable.
-        let arrangementKey = info.id ?? String(format: "serial-%08x", displaySerial)
         let sizeInPoints = CGSize(width: pointsWide, height: pointsHigh)
         // Creating a display whose serial is still registered fails — e.g. a
         // just-quit instance's display lingers in WindowServer for a moment
@@ -823,7 +871,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 if stopped { return }
                 created = await MainActor.run {
                     guard !self.stopped else { return nil }
-                    let restoreOrigin = DisplayArrangement.origin(for: sizeInPoints, device: arrangementKey)
+                    let restoreOrigin = DisplayArrangement.origin(
+                        for: sizeInPoints, device: arrangementKey, excludingDisplayID: nil)
                     // The productID moves with the serial: field data in #206
                     // suggests some macOS versions key the hostile state on
                     // the product, not the serial — bumping both escapes
@@ -835,11 +884,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                                           sizeInMillimeters: mm,
                                           serialNum: serial &+ totalOffset,
                                           productID: 0x4F53 &+ totalOffset,
-                                          restoreOrigin: restoreOrigin,
-                                          onOriginChange: { origin, currentSize in
-                                              DisplayArrangement.save(origin: origin, size: currentSize,
-                                                                      device: arrangementKey)
-                                          })
+                                          restoreOrigin: restoreOrigin)
                 }
                 if stopped { throw CancellationError() }
                 if let created {
@@ -901,7 +946,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 return vd.resize(pointsWide: requestedCanvas.pointsWide,
                                  pointsHigh: requestedCanvas.pointsHigh,
                                  movingTo: DisplayArrangement.origin(for: requestedCanvas.cgSize,
-                                                                     device: arrangementKey))
+                                                                     device: arrangementKey,
+                                                                     excludingDisplayID: vd.displayID))
             }
             try ensureActiveDisplay(vd)
             if promoted {
@@ -922,7 +968,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                         return vd.resize(pointsWide: bootstrapCanvas.pointsWide,
                                          pointsHigh: bootstrapCanvas.pointsHigh,
                                          movingTo: DisplayArrangement.origin(for: bootstrapCanvas.cgSize,
-                                                                             device: arrangementKey))
+                                                                             device: arrangementKey,
+                                                                             excludingDisplayID: vd.displayID))
                     }
                     try ensureActiveDisplay(vd)
                     guard rolledBack else { throw error }
@@ -937,12 +984,19 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         try ensureActiveDisplay(vd)
+        await MainActor.run {
+            guard !self.stopped, self.virtualDisplay === vd else { return }
+            self.bindDisplayCallbacks(vd, arrangementKey: arrangementKey)
+        }
         inputInjector = InputInjector(displayID: vd.displayID)
         try await startCapture(display: captureDisplay,
                                sourcePixelsWide: vd.pixelsWide,
                                sourcePixelsHigh: vd.pixelsHigh,
                                receiver: info)
         try ensureActiveDisplay(vd)
+
+        let readyID = vd.displayID
+        Task { @MainActor in self.onExtendDisplayReady?(readyID, false) }
 
         // Debug aid (`defaults write com.peetzweg.opensidecar.mac testPattern -bool true`):
         // an animated window on the virtual display generates a constant frame
@@ -1076,7 +1130,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 guard !self.stopped, self.virtualDisplay === vd else { return false }
                 return vd.resize(pointsWide: pointsWide, pointsHigh: pointsHigh, scale: scale,
                                  movingTo: DisplayArrangement.origin(for: size,
-                                                                     device: arrangementKey))
+                                                                     device: arrangementKey,
+                                                                     excludingDisplayID: vd.displayID))
             }
         } else {
             true
@@ -1107,7 +1162,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                                  pointsHigh: previous.pointsHigh,
                                  scale: previous.scale,
                                  movingTo: DisplayArrangement.origin(for: previous.cgSize,
-                                                                     device: arrangementKey))
+                                                                     device: arrangementKey,
+                                                                     excludingDisplayID: vd.displayID))
             }
             try ensureActiveDisplay(vd)
             guard rolledBack else { return false }
@@ -1120,7 +1176,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                                sourcePixelsHigh: pointsHigh * scale,
                                receiver: info)
         try ensureActiveDisplay(vd)
-        if dimensionsChanged {
+        if dimensionsChanged || inputInjector == nil {
             inputInjector = InputInjector(displayID: vd.displayID)
         }
 
@@ -1337,7 +1393,32 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         await status("\(mode == .extend ? "Extending to" : "Mirroring to") \(kind) (\(pixelsWide)×\(pixelsHigh))")
     }
 
+    @MainActor
+    private func bindDisplayCallbacks(_ vd: VirtualDisplay, arrangementKey: String) {
+        vd.onModeRefused = { [weak self] refused in
+            self?.queue.async {
+                guard let self, let info = self.lastHello else { return }
+                self.modeRefused(refused, info: info)
+            }
+        }
+        vd.onOriginChange = { origin, currentSize, displayID in
+            DisplayArrangement.save(origin: origin, size: currentSize,
+                                    device: arrangementKey,
+                                    excludingDisplayID: displayID)
+        }
+        vd.onTopologyChange = { currentSize, displayID in
+            DisplayArrangement.origin(for: currentSize,
+                                      device: arrangementKey,
+                                      excludingDisplayID: displayID)
+        }
+    }
+
     func stop() {
+        _ = stop(preservingVirtualDisplay: false)
+    }
+
+    @discardableResult
+    func stop(preservingVirtualDisplay: Bool) -> VirtualDisplay? {
         stopped = true
         invalidateCapturePipeline(discardingLastFrame: true)
         stopCursorPositionEcho()
@@ -1359,7 +1440,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             self?.encoderRecoveryWork = nil
         }
         teardownEncoder()
-        virtualDisplay = nil   // releasing it removes the display
+        var preserved: VirtualDisplay?
+        if preservingVirtualDisplay, let vd = virtualDisplay,
+           !CGDisplayBounds(vd.displayID).isEmpty {
+            preserved = vd
+            Task { @MainActor in vd.onModeRefused = nil }
+        }
+        virtualDisplay = nil   // releasing it removes the display unless returned
         cancelDropReplayTimer()
         #if DEBUG
         queue.async { [weak self] in self?.cancelSettleRefinement() }
@@ -1369,6 +1456,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             self?.helloContinuation?.resume(throwing: CancellationError())
             self?.helloContinuation = nil
         }
+        return preserved
     }
 
     /// Migrate the live session to another transport: swap the socket under

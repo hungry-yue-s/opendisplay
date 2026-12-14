@@ -131,4 +131,80 @@ final class DisplayArrangementTests: XCTestCase {
 
         XCTAssertEqual(target, CGPoint(x: -933, y: 345))
     }
+
+    func testInferredMainDisplaySideRequiresCrossAxisOverlap() {
+        // Shares x = 0 with main (0, 0, 1512, 982) but sits completely below it
+        // (y = 1155...2223), so it must NOT be misclassified as .left of main.
+        let belowExt = CGRect(x: -1_600, y: 1_155, width: 1_600, height: 1_068)
+        XCTAssertNil(DisplayArrangement.inferredMainDisplaySide(of: belowExt, relativeTo: main))
+    }
+
+    func testTopologyIDIsOrderIndependentAndDistinguishesSetups() {
+        let single = DisplayArrangement.topologyID(for: ["MAIN:main"])
+        let multiA = DisplayArrangement.topologyID(for: ["MAIN:main", "EXT1:ext", "EXT2:ext"])
+        let multiB = DisplayArrangement.topologyID(for: ["EXT2:ext", "MAIN:main", "EXT1:ext"])
+
+        XCTAssertEqual(multiA, multiB)
+        XCTAssertNotEqual(single, multiA)
+    }
+
+    func testTopologyScopedSaveAndOriginKeepDeskSetupsIsolated() {
+        let suiteName = "DisplayArrangementTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let topo4 = "topo-four"
+        let topo1 = "topo-one"
+        let ext4K = CGRect(x: -3_008, y: -537, width: 3_008, height: 1_692)
+        let extVert = CGRect(x: -4_448, y: -1_030, width: 1_440, height: 2_560)
+        let tabletSize = CGSize(width: 1_600, height: 1_068)
+        let bootstrapSize = CGSize(width: 1_348, height: 900)
+
+        DisplayArrangement.save(origin: CGPoint(x: -2_242, y: 1_155),
+                                size: tabletSize, device: "dev1",
+                                topology: topo4, main: main, defaults: defaults)
+        DisplayArrangement.save(origin: CGPoint(x: -1_600, y: 982),
+                                size: tabletSize, device: "dev1",
+                                topology: topo1, main: main, defaults: defaults)
+
+        XCTAssertEqual(
+            DisplayArrangement.origin(for: tabletSize, device: "dev1", topology: topo4,
+                                      main: main, otherDisplays: [main, ext4K, extVert], defaults: defaults),
+            CGPoint(x: -2_242, y: 1_155)
+        )
+        XCTAssertEqual(
+            DisplayArrangement.origin(for: tabletSize, device: "dev1", topology: topo1,
+                                      main: main, otherDisplays: [main], defaults: defaults),
+            CGPoint(x: -1_600, y: 982)
+        )
+        // Bootstrap 1348x900 under topo4 must stay attached under ext4K, NOT jump to (-1348, 982).
+        let bootstrapOrigin = DisplayArrangement.origin(
+            for: bootstrapSize, device: "dev1", topology: topo4,
+            main: main, otherDisplays: [main, ext4K, extVert], defaults: defaults)
+        XCTAssertEqual(bootstrapOrigin?.y, 1_155)
+        XCTAssertEqual(bootstrapOrigin.map { $0.x >= ext4K.minX && $0.x + bootstrapSize.width <= ext4K.maxX }, true)
+    }
+
+    func testLegacyFallbackMigratesValidRecordAndRejectsOverlappingOne() {
+        let suiteName = "DisplayArrangementTests.Legacy.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let ext4K = CGRect(x: -3_008, y: -537, width: 3_008, height: 1_692)
+        let tabletSize = CGSize(width: 1_600, height: 1_068)
+
+        defaults.set([-2_242, 1_155, 1_600, 1_068], forKey: "displayOrigin.devA")
+        XCTAssertEqual(
+            DisplayArrangement.origin(for: tabletSize, device: "devA", topology: "topo-new",
+                                      main: main, otherDisplays: [main, ext4K], defaults: defaults),
+            CGPoint(x: -2_242, y: 1_155)
+        )
+
+        // Overlaps ext4K (y: 982..2050 overlaps -537..1155 and x: -1600..0 overlaps -3008..0)
+        defaults.set([-1_600, 982, 1_600, 1_068, 0], forKey: "displayOrigin.devB")
+        XCTAssertNil(
+            DisplayArrangement.origin(for: tabletSize, device: "devB", topology: "topo-new",
+                                      main: main, otherDisplays: [main, ext4K], defaults: defaults)
+        )
+    }
 }
