@@ -24,6 +24,12 @@ jobs:
           swiftc -swift-version 5 Mac/AndroidUSB.swift tools/test-android-usb.swift -o build/test-android-usb
           build/test-android-usb
 
+      - name: Encoder recovery regression checks
+        run: |
+          mkdir -p build
+          swiftc -swift-version 5 Mac/EncoderRecoveryPolicy.swift tools/test-encoder-recovery.swift -o build/test-encoder-recovery
+          build/test-encoder-recovery
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

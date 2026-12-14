@@ -61,6 +61,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // the session — teardown plus auto-connect opt-out — so the app honors
     // the stop instead of fighting it.
     @MainActor var onCaptureStoppedByUser: (() -> Void)?
+    // Fired when the video encoder fails permanently after bounded recovery
+    // attempts — the controller stops the pipeline and surfaces the failure.
+    @MainActor var onEncoderFailed: ((String) -> Void)?
     // Fired when the device's display identity had to be abandoned (macOS
     // saved hostile state for it — see setupExtend) and a bumped identity
     // came online instead: carries the validated TOTAL offset from the
@@ -587,31 +590,122 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         return false
         #endif
     }()
+    private var encoderRecoveryPolicy = EncoderRecoveryPolicy()
+    private var encoderRecoveryWork: DispatchWorkItem?
     private var hevcEncoderFailed: Bool {
-        get { pipelineLock.lock(); defer { pipelineLock.unlock() }; return hevcEncoderFailedStorage }
-        set { pipelineLock.lock(); hevcEncoderFailedStorage = newValue; pipelineLock.unlock() }
+        get { pipelineLock.lock(); defer { pipelineLock.unlock() }; return encoderRecoveryPolicy.hevcFailed }
+        set {
+            pipelineLock.lock()
+            if newValue { encoderRecoveryPolicy.markHEVCFailed() }
+            pipelineLock.unlock()
+        }
     }
-    private var hevcEncoderFailedStorage = false
-    private var consecutiveEncodeFailures = 0   // guarded by pipelineLock
+
+    deinit {
+        if let encoder { VTCompressionSessionInvalidate(encoder) }
+    }
+
+    private func currentEncoder() -> VTCompressionSession? {
+        pipelineLock.lock()
+        defer { pipelineLock.unlock() }
+        return encoder
+    }
+
+    private func replaceEncoder(with newEncoder: VTCompressionSession?) {
+        pipelineLock.lock()
+        let old = encoder
+        encoder = newEncoder
+        pipelineLock.unlock()
+        if let old { VTCompressionSessionInvalidate(old) }
+    }
+
+    private func teardownEncoder() {
+        replaceEncoder(with: nil)
+    }
 
     /// A session can be created and then reject every frame, which leaves the
-    /// receiver black. For HEVC that is recoverable: after a run of failures
-    /// with no success, switch this sender to H.264 and rebuild the stream
-    /// (canvas included) from the latest hello.
-    private func noteEncodeResult(succeeded: Bool) {
+    /// receiver black. For HEVC, fall back to H.264; for H.264 (or repeated
+    /// fatal VideoToolbox errors), rebuild the encoder/capture session with
+    /// bounded backoff and surface a failure if recovery is exhausted.
+    private func noteEncodeResult(succeeded: Bool, status: OSStatus = noErr, generation: UInt64) {
         pipelineLock.lock()
-        consecutiveEncodeFailures = succeeded ? 0 : consecutiveEncodeFailures + 1
-        let giveUp = !succeeded && consecutiveEncodeFailures == 30
-            && activeStreamConfiguration?.codec == VideoStreamConfiguration.hevcCodec
-            && !hevcEncoderFailedStorage
-        if giveUp { hevcEncoderFailedStorage = true }
-        pipelineLock.unlock()
-        guard giveUp else { return }
-        Log.info("HEVC encoder failed 30 frames in a row; switching to H.264")
-        queue.async { [weak self] in
-            guard let self, let info = self.lastHello else { return }
-            Task { await self.reconfigure(info) }
+        guard captureGeneration == generation else {
+            pipelineLock.unlock()
+            return
         }
+        let isHEVC = activeStreamConfiguration?.codec == VideoStreamConfiguration.hevcCodec
+        let action = encoderRecoveryPolicy.record(succeeded: succeeded, status: status, isHEVC: isHEVC)
+        pipelineLock.unlock()
+        executeEncoderRecoveryAction(action)
+    }
+
+    private func executeEncoderRecoveryAction(_ action: EncoderRecoveryPolicy.Action) {
+        switch action {
+        case .none:
+            break
+        case .fallbackToH264:
+            Log.info("HEVC encoder failed; switching to H.264")
+            scheduleEncoderRecovery(delay: 0, reason: "HEVC fallback")
+        case .recover(let attempt, let delay, let disableLowLatency, let status):
+            Log.info("encoder failed with status \(status); scheduling recovery #\(attempt) in \(delay)s (lowLatencyDisabled=\(disableLowLatency))")
+            scheduleEncoderRecovery(delay: delay, reason: "encoder status \(status) recovery #\(attempt)")
+        case .giveUp(let status, let attempts):
+            Log.info("FATAL: video encoder failed permanently (status \(status) after \(attempts) recovery attempts)")
+            queue.async { [weak self] in
+                self?.encoderRecoveryWork?.cancel()
+                self?.encoderRecoveryWork = nil
+            }
+            let message = "Video encoder error (\(status)) — reconnect or restart OpenDisplay"
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let onEncoderFailed = self.onEncoderFailed {
+                    onEncoderFailed(message)
+                } else {
+                    self.onStatus?("Failed: \(message)")
+                    self.stop()
+                }
+            }
+        }
+    }
+
+    private func scheduleEncoderRecovery(delay: TimeInterval, reason: String) {
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.encoderRecoveryWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.stopped else { return }
+                self.encoderRecoveryWork = nil
+                guard self.consoleCanCapture, let info = self.lastHello else {
+                    self.finishEncoderRecovery()
+                    return
+                }
+                Log.info("running encoder recovery (\(reason))")
+                Task {
+                    let failureStatus = await self.reconfigure(info)
+                    guard !self.stopped else { return }
+                    if let failureStatus {
+                        self.handleEncoderRecoverySetupFailure(status: failureStatus)
+                    } else {
+                        self.finishEncoderRecovery()
+                    }
+                }
+            }
+            self.encoderRecoveryWork = work
+            self.queue.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private func handleEncoderRecoverySetupFailure(status: OSStatus) {
+        pipelineLock.lock()
+        let action = encoderRecoveryPolicy.recordRecoverySetupFailure(status: status)
+        pipelineLock.unlock()
+        executeEncoderRecoveryAction(action)
+    }
+
+    private func finishEncoderRecovery() {
+        pipelineLock.lock()
+        encoderRecoveryPolicy.recoveryFinished()
+        pipelineLock.unlock()
     }
     private static let hevcProbeLock = NSLock()
     private static var hevcProbeResults: [String: Bool] = [:]
@@ -863,8 +957,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// constraints. Loops until the stream matches the latest hello, so a
     /// capability update that arrives mid-rebuild is not lost.
     private var reconfiguring = false
-    private func reconfigure(_ info: PhoneInfo) async {
-        guard !reconfiguring, !stopped else { return }
+    @discardableResult
+    private func reconfigure(_ info: PhoneInfo) async -> OSStatus? {
+        guard !reconfiguring, !stopped else { return nil }
         reconfiguring = true
         defer { reconfiguring = false }
         var target = info
@@ -877,8 +972,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             invalidateCapturePipeline(discardingLastFrame: true)
             if let stream { try? await stream.stopCapture() }
             stream = nil
-            if let encoder { VTCompressionSessionInvalidate(encoder) }
-            encoder = nil
+            teardownEncoder()
             needsKeyframe = true
             do {
                 switch mode {
@@ -906,10 +1000,14 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                     }
                 }
             } catch {
-                if error is CancellationError { return }
+                if error is CancellationError { return nil }
                 Log.info("reconfigure failed: \(error)")
                 await status("Stream reconfiguration failed: \(error.localizedDescription)")
-                return
+                let nsError = error as NSError
+                if let vtStatus = nsError.userInfo["vtStatus"] as? Int {
+                    return OSStatus(vtStatus)
+                }
+                return kVTVideoEncoderMalfunctionErr
             }
             if let latest = lastHello,
                streamSelectionInputsChanged(from: target, to: latest) || canvasNeedsRebuild {
@@ -917,8 +1015,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 target = latest
                 continue
             }
-            return
+            return nil
         }
+        return nil
     }
 
     /// Set when the HEVC encoder failed after the canvas was sized for HEVC:
@@ -1165,6 +1264,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         try Task.checkCancellation()
         guard !stopped else { throw CancellationError() }
         invalidateCapturePipeline(discardingLastFrame: true)
+        teardownEncoder()
+        if let existingStream = self.stream {
+            self.stream = nil
+            try? await existingStream.stopCapture()
+        }
         let generation = captureGenerationNow
         do {
             try setupEncoder(selected)
@@ -1197,7 +1301,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         do {
             try await stream.startCapture()
         } catch {
-            if self.stream === stream { self.stream = nil }
+            if self.stream === stream {
+                self.stream = nil
+                invalidateCapturePipeline(discardingLastFrame: true)
+                teardownEncoder()
+            }
             throw error
         }
         do {
@@ -1208,8 +1316,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             if self.stream === stream {
                 self.stream = nil
                 invalidateCapturePipeline(discardingLastFrame: true)
-                if let encoder { VTCompressionSessionInvalidate(encoder) }
-                encoder = nil
+                teardownEncoder()
             }
             throw error
         }
@@ -1248,9 +1355,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             self?.stopUpgradeProbing()
             self?.captureRecoveryWork?.cancel()
             self?.captureRecoveryWork = nil
+            self?.encoderRecoveryWork?.cancel()
+            self?.encoderRecoveryWork = nil
         }
-        if let encoder { VTCompressionSessionInvalidate(encoder) }
-        encoder = nil
+        teardownEncoder()
         virtualDisplay = nil   // releasing it removes the display
         cancelDropReplayTimer()
         #if DEBUG
@@ -1389,7 +1497,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // stream — rebuild instead of sitting dead until an app restart.
         guard !stopped, mode == .extend else { return }
         invalidateCapturePipeline()
+        teardownEncoder()
         self.stream = nil
+        queue.async { [weak self] in
+            self?.encoderRecoveryWork?.cancel()
+            self?.encoderRecoveryWork = nil
+            self?.finishEncoderRecovery()
+        }
         scheduleCaptureRecovery()
     }
 
@@ -2449,10 +2563,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // MARK: - Encoder setup
 
-    /// Create the compression session into `encoder`, optionally requiring an
-    /// encoder that supports low-latency rate control.
+    /// Create a compression session into a local handle, optionally requiring
+    /// an encoder that supports low-latency rate control.
     private func createCompressionSession(width: Int, height: Int,
-                                          codec: String, lowLatency: Bool) -> OSStatus {
+                                          codec: String, lowLatency: Bool) -> (session: VTCompressionSession?, status: OSStatus) {
         var spec: [CFString: Any] = [:]
         if lowLatency {
             spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = kCFBooleanTrue
@@ -2460,7 +2574,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         if codec == VideoStreamConfiguration.hevcCodec {
             spec[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = kCFBooleanTrue
         }
-        return VTCompressionSessionCreate(
+        var session: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
             allocator: nil,
             width: Int32(width), height: Int32(height),
             codecType: codec == VideoStreamConfiguration.hevcCodec
@@ -2470,8 +2585,46 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             compressedDataAllocator: nil,
             outputCallback: nil,
             refcon: nil,
-            compressionSessionOut: &encoder
+            compressionSessionOut: &session
         )
+        return (session, status)
+    }
+
+    private func makePreparedCompressionSession(_ configuration: VideoStreamConfiguration,
+                                                bitrate: Int,
+                                                lowLatency: Bool) -> (session: VTCompressionSession?, status: OSStatus) {
+        let width = configuration.encodedSize.width
+        let height = configuration.encodedSize.height
+        let (created, status) = createCompressionSession(
+            width: width, height: height, codec: configuration.codec, lowLatency: lowLatency
+        )
+        guard let session = created, status == noErr else {
+            if let created { VTCompressionSessionInvalidate(created) }
+            return (nil, status == noErr ? kVTCouldNotCreateInstanceErr : status)
+        }
+        // Low-latency settings: real-time, no B-frames, periodic keyframes.
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
+                             value: configuration.codec == VideoStreamConfiguration.hevcCodec
+                                 ? kVTProfileLevel_HEVC_Main_AutoLevel
+                                 : kVTProfileLevel_H264_High_AutoLevel)
+        // No periodic IDRs: each one is a bitrate spike → transmit-time hiccup.
+        // TCP never loses data, and we force a keyframe on reconnect/drop.
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 3600 as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 60 as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
+                             value: bitrate as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate,
+                             value: configuration.framesPerSecond as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
+        let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(session)
+        if prepareStatus != noErr {
+            VTCompressionSessionInvalidate(session)
+            return (nil, prepareStatus)
+        }
+        return (session, noErr)
     }
 
     private func setupEncoder(_ configuration: VideoStreamConfiguration) throws {
@@ -2482,12 +2635,25 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 NSLocalizedDescriptionKey: "HEVC encoder disabled by -failHEVCSession"])
         }
         #endif
+        teardownEncoder()
         let width = configuration.encodedSize.width
         let height = configuration.encodedSize.height
+        pipelineLock.lock()
+        let lowLatencyDisabled = encoderRecoveryPolicy.lowLatencyDisabled
+        pipelineLock.unlock()
         // Low-latency rate control: the hardware encoder emits every frame
         // immediately instead of pipelining. (`-lowlatency NO` for A/B.)
-        let lowLatency = UserDefaults.standard.object(forKey: "lowlatency") == nil
-            || UserDefaults.standard.bool(forKey: "lowlatency")
+        let lowLatency = !lowLatencyDisabled
+            && (UserDefaults.standard.object(forKey: "lowlatency") == nil
+                || UserDefaults.standard.bool(forKey: "lowlatency"))
+        var bitrate = configuration.bitrate
+        #if DEBUG
+        // -bitrate <Mbps>: dev override for the wired-bitrate A/B (#322 step 1).
+        let bitrateOverride = UserDefaults.standard.integer(forKey: "bitrate")
+        if bitrateOverride > 0 { bitrate = bitrateOverride * 1_000_000 }
+        #endif
+        baseBitrate = bitrate
+
         // The spec filters which encoder VideoToolbox is allowed to pick, so an
         // unsupported key fails creation outright rather than being ignored the
         // way the properties below are: this key *requires* an encoder that
@@ -2499,57 +2665,27 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // prevents. Measured on Apple silicon at a paced 60fps: 5.3ms mean
         // submit→emit without the spec vs 6.1ms with it, 1 frame held either
         // way. (Overfeeding it at ~320fps does queue ~8 frames, hence the cap.)
-        var status = createCompressionSession(width: width, height: height,
-                                              codec: configuration.codec, lowLatency: lowLatency)
+        var (newEncoder, status) = makePreparedCompressionSession(configuration, bitrate: bitrate, lowLatency: lowLatency)
         var usedFallback = false
-        if encoder == nil, lowLatency {
+        if newEncoder == nil, lowLatency {
             Log.info("VTCompressionSessionCreate failed with low-latency rate control (status \(status)) — retrying without an encoder specification")
-            status = createCompressionSession(width: width, height: height,
-                                              codec: configuration.codec, lowLatency: false)
+            (newEncoder, status) = makePreparedCompressionSession(configuration, bitrate: bitrate, lowLatency: false)
             usedFallback = true
         }
-        guard let encoder else {
+        guard let newEncoder else {
             // Returning here used to leave the session "connected, all green"
             // with a dead encoder and a black receiver. Throw so the failure
             // reaches the UI as a red "Failed:" status.
-            Log.info("FATAL: VTCompressionSessionCreate failed (status \(status))")
+            Log.info("FATAL: VTCompressionSession setup failed (status \(status))")
             throw NSError(domain: "MacSender", code: 4, userInfo: [
                 NSLocalizedDescriptionKey:
-                    "This Mac's video encoder could not be started (VideoToolbox error \(status))"
+                    "This Mac's video encoder could not be started (VideoToolbox error \(status))",
+                "vtStatus": Int(status)
             ])
         }
-        // Low-latency settings: real-time, no B-frames, periodic keyframes.
-        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_ProfileLevel,
-                             value: configuration.codec == VideoStreamConfiguration.hevcCodec
-                                 ? kVTProfileLevel_HEVC_Main_AutoLevel
-                                 : kVTProfileLevel_H264_High_AutoLevel)
-        // No periodic IDRs: each one is a bitrate spike → transmit-time hiccup.
-        // TCP never loses data, and we force a keyframe on reconnect/drop.
-        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 3600 as CFNumber)
-        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 60 as CFNumber)
-        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
-        baseBitrate = configuration.bitrate
-        #if DEBUG
-        // -bitrate <Mbps>: dev override for the wired-bitrate A/B (#322 step 1).
-        let bitrateOverride = UserDefaults.standard.integer(forKey: "bitrate")
-        if bitrateOverride > 0 { baseBitrate = bitrateOverride * 1_000_000 }
-        #endif
-        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate,
-                             value: baseBitrate as CFNumber)
-        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_ExpectedFrameRate,
-                             value: configuration.framesPerSecond as CFNumber)
-        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
-        let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(encoder)
-        if prepareStatus != noErr, configuration.codec == VideoStreamConfiguration.hevcCodec {
-            VTCompressionSessionInvalidate(encoder)
-            self.encoder = nil
-            throw NSError(domain: "MacSender", code: 4, userInfo: [
-                NSLocalizedDescriptionKey: "HEVC encoder could not prepare (status \(prepareStatus))"])
-        }
+        replaceEncoder(with: newEncoder)
         pipelineLock.lock()
-        consecutiveEncodeFailures = 0
+        encoderRecoveryPolicy.resetConsecutiveFailures()
         pipelineLock.unlock()
         Log.info("encoder ready: \(width)x\(height) \(configuration.codec.uppercased()) \(baseBitrate / 1_000_000)Mbps @\(configuration.framesPerSecond)fps quality=\(quality.rawValue) lowLatencyRC=\(lowLatency && !usedFallback)\(usedFallback ? " (fallback)" : "")")
     }
@@ -2659,7 +2795,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func setEncoderBitrate(_ bitrate: Int) {
-        guard let encoder, bitrate > 0 else { return }
+        guard let encoder = currentEncoder(), bitrate > 0 else { return }
         VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate,
                              value: bitrate as CFNumber)
     }
@@ -2708,7 +2844,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime, generation: UInt64) {
-        guard generation == captureGenerationNow, let encoder else { return }
+        guard generation == captureGenerationNow else { return }
         guard shouldSubmitFrame(at: CMTimeGetSeconds(pts)) else {
             // Preserve the latest changed frame if capture goes idle before the
             // next admission slot; the existing replay path sends it later.
@@ -2716,6 +2852,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         pipelineLock.lock()
+        guard captureGeneration == generation, let activeEncoder = encoder else {
+            pipelineLock.unlock()
+            return
+        }
         pendingEncodes += 1
         pipelineLock.unlock()
         let deliveryGeneration = connectionGeneration
@@ -2726,7 +2866,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             needsKeyframe = false
         }
         let submitStatus = VTCompressionSessionEncodeFrame(
-            encoder,
+            activeEncoder,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: pts,
             duration: .invalid,
@@ -2736,13 +2876,17 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let self else { return }
             var deliveryEnqueued = false
             defer {
-                if !deliveryEnqueued { self.finishPendingEncode() }
+                if !deliveryEnqueued { self.finishPendingEncode(for: generation) }
             }
-            self.noteEncodeResult(succeeded: status == noErr && buffer != nil)
+            self.noteEncodeResult(succeeded: status == noErr && buffer != nil, status: status, generation: generation)
             guard status == noErr, let buffer else {
                 // A session rejecting every frame looks healthy in all other
                 // counters — the receiver just stays black. Don't be silent.
                 self.pipelineLock.lock()
+                guard self.captureGeneration == generation else {
+                    self.pipelineLock.unlock()
+                    return
+                }
                 let logAction = self.encodeOutputFailureLogPolicy.record(
                     status,
                     at: ProcessInfo.processInfo.systemUptime
@@ -2768,25 +2912,31 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             // encodes started before a drop won't reach here again, so cancel replay.
             cancelDropReplayTimer()
         } else {
-            pipelineLock.lock()
-            pendingEncodes = max(0, pendingEncodes - 1)
+            finishPendingEncode(for: generation)
             // A dead encoder session keeps failing, and this runs per frame, so
             // an unthrottled line here is ~60/sec for as long as the problem
             // lasts. Report at most once a second and carry the count: the
             // status code is the diagnosis, the rate is just a number.
+            pipelineLock.lock()
+            guard captureGeneration == generation else {
+                pipelineLock.unlock()
+                return
+            }
             let logAction = encodeFailureLogPolicy.record(
                 submitStatus,
                 at: ProcessInfo.processInfo.systemUptime
             )
             pipelineLock.unlock()
             handleEncodeFailureLogAction(logAction)
-            noteEncodeResult(succeeded: false)
+            noteEncodeResult(succeeded: false, status: submitStatus, generation: generation)
         }
     }
 
-    private func finishPendingEncode() {
+    private func finishPendingEncode(for generation: UInt64) {
         pipelineLock.lock()
-        pendingEncodes = max(0, pendingEncodes - 1)
+        if captureGeneration == generation {
+            pendingEncodes = max(0, pendingEncodes - 1)
+        }
         pipelineLock.unlock()
     }
 
@@ -3011,7 +3161,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                                connectionGeneration: UInt64) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.finishPendingEncode()
+            self.finishPendingEncode(for: captureGeneration)
             guard self.captureGenerationNow == captureGeneration,
                   self.connectionGeneration == connectionGeneration else { return }
             self.sendFramedOnQueue(payload)
@@ -3088,6 +3238,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private func invalidateCapturePipeline(discardingLastFrame: Bool = false) {
         pipelineLock.lock()
         captureGeneration &+= 1
+        pendingEncodes = 0
         activeStreamConfiguration = nil
         frameRateLimiter = FrameRateLimiter(framesPerSecond: 60)
         pipelineLock.unlock()

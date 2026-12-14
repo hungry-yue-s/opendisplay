@@ -210,9 +210,10 @@ final class AndroidUSB: ObservableObject {
                 updated.append(old)
             }
             if devices != updated { devices = updated }
-            issue = nil
+            if issue != nil { issue = nil }
         } catch {
-            issue = error.localizedDescription
+            let message = error.localizedDescription
+            if issue != message { issue = message }
             // Don't advertise a live path after ADB itself has failed.
             for serial in Array(ready.keys) { onUnavailable?(serial) }
             ready.removeAll()

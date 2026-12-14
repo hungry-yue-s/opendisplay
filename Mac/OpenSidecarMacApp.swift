@@ -685,7 +685,8 @@ final class SenderController: ObservableObject {
             self.autoConnect()
         }
         sender.onStats = { [weak session] frames, _ in
-            session?.framesSent = frames
+            guard let session, session.framesSent != frames else { return }
+            session.framesSent = frames
         }
         sender.onDisconnected = { [weak self, weak session] in
             // Device unplugged / left the network and stayed gone: end this
@@ -715,6 +716,13 @@ final class SenderController: ObservableObject {
             guard let self, let session, self.session(for: session.id) === session else { return }
             Log.info("session \(session.id) capture stopped via the system UI — honoring as disconnect")
             self.disconnect(session)
+        }
+        sender.onEncoderFailed = { [weak self, weak session] message in
+            guard let self, let session, self.session(for: session.id) === session else { return }
+            Log.info("session \(session.id) encoder failed — \(message)")
+            session.status = "Failed: \(message)"
+            session.failed = true
+            session.sender.stop()
         }
         sender.onDisplayIdentityBumped = { [weak session] totalOffset in
             // The sender reports the validated absolute offset — store it
@@ -921,8 +929,10 @@ final class PermissionMonitor: ObservableObject {
     }
 
     func refresh() {
-        screenRecording = CGPreflightScreenCaptureAccess()
-        accessibility = AXIsProcessTrusted()
+        let newScreenRecording = CGPreflightScreenCaptureAccess()
+        if screenRecording != newScreenRecording { screenRecording = newScreenRecording }
+        let newAccessibility = AXIsProcessTrusted()
+        if accessibility != newAccessibility { accessibility = newAccessibility }
     }
 
     /// Fire the system permission dialog on demand. macOS only shows each

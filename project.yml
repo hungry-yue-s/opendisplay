@@ -155,6 +155,7 @@ targets:
       - Mac/DesktopPolicy.swift
       - Mac/Log.swift
       - Mac/LogPolicies.swift
+      - Mac/EncoderRecoveryPolicy.swift
       - Shared/Protocol.swift
       - Shared/DirectCable.swift
       - Shared/LogSnapshot.swift
